@@ -7,7 +7,7 @@ import { CirclePlus, Info } from "lucide-react";
 import { getPresentationDocumentsAction, processDocumentAction } from "@/app/dashboard/create/actions";
 import { DocumentStatusList, type StatusRow } from "@/components/create/upload/document-status-list";
 import { UPLOAD_MESSAGES, uploadToStorage } from "@/components/create/upload/storage-upload";
-import { needsPolling, phaseFromProcessResult, phaseFromStatusView, runSummary, type FileProgress } from "@/components/create/upload/upload-state";
+import { needsPolling, pollDelay, phaseFromProcessResult, phaseFromStatusView, runSummary, type FileProgress } from "@/components/create/upload/upload-state";
 import { buttonVariants } from "@/components/ui/button";
 import { getPublicEnv } from "@/lib/env/public";
 import { checkFile } from "@/lib/file-validation";
@@ -15,10 +15,11 @@ import { GRADE_LEVELS, LANGUAGES, SUBJECTS, THEMES, labelFor } from "@/lib/prese
 import type { PresentationDocumentsView } from "@/lib/server/documents/service";
 import { createClient } from "@/lib/supabase/client";
 
-const POLL_INTERVAL_MS = 3000;
-const MAX_POLLS = 40;
 
-type Override = Partial<Pick<FileProgress, "phase" | "uploadedBytes" | "error" | "retry">>;
+type Override = Partial<Pick<FileProgress, "phase" | "uploadedBytes" | "error" | "retry" | "retryAt">> & {
+  /** A finished attempt's message: shown only while the server still says the file needs a retry. */
+  settled?: boolean;
+};
 
 /**
  * Live view of a presentation's documents. The initial data is loaded server-side (DAL + RLS);
@@ -28,6 +29,7 @@ type Override = Partial<Pick<FileProgress, "phase" | "uploadedBytes" | "error" |
  */
 export function PresentationStatusView({ initial }: { initial: PresentationDocumentsView }) {
   const [view, setView] = useState(initial);
+  const [receivedAt, setReceivedAt] = useState(() => Date.now()); // the server's "seconds left" count from here
   const [overrides, setOverrides] = useState<Record<string, Override>>({});
   const [inFlight, setInFlight] = useState(0);
 
@@ -42,33 +44,47 @@ export function PresentationStatusView({ initial }: { initial: PresentationDocum
   const refresh = useCallback(async () => {
     try {
       const result = await getPresentationDocumentsAction(view.presentationId);
-      if (result.ok) setView(result.data);
+      if (result.ok) {
+        setView(result.data);
+        setReceivedAt(Date.now());
+      }
+      return result.ok;
     } catch {
       // keep the last known state; the next poll or action refreshes it
+      return false;
     }
   }, [view.presentationId]);
 
-  const rows: StatusRow[] = view.documents.map((doc) => ({
-    key: doc.documentId,
-    name: doc.fileName,
-    size: doc.fileSize,
-    fileType: doc.fileType,
-    extract: doc.extract,
-    uploadedBytes: 0,
-    ...phaseFromStatusView(doc),
-    ...overrides[doc.documentId],
-  }));
+  const rows: StatusRow[] = view.documents.map((doc) => {
+    const server = phaseFromStatusView(doc, receivedAt);
+    const override = overrides[doc.documentId];
+    // The server always wins, except that the message of the last attempt stays until it changes.
+    const apply = override && (!override.settled || server.phase === "needs_retry");
+    return {
+      key: doc.documentId,
+      name: doc.fileName,
+      size: doc.fileSize,
+      fileType: doc.fileType,
+      extract: doc.extract,
+      uploadedBytes: 0,
+      ...server,
+      ...(apply ? { ...override, retryAt: server.retryAt ?? override.retryAt } : {}),
+    };
+  });
 
   async function process(key: string) {
-    setOverride(key, { phase: "processing", error: undefined, retry: null });
+    setOverride(key, { phase: "processing", error: undefined, retry: null, retryAt: undefined, settled: false });
+    let outcome: Override;
     try {
-      const result = await processDocumentAction(key);
-      setOverride(key, phaseFromProcessResult(result));
+      outcome = phaseFromProcessResult(await processDocumentAction(key)); // only the id leaves the browser
     } catch {
-      setOverride(key, { phase: "needs_retry", retry: "process", error: { code: "INTERNAL_ERROR", message: "We couldn’t reach the server. Check your connection and try again.", retryable: true } });
+      outcome = { phase: "needs_retry", retry: "process", error: { code: "INTERNAL_ERROR", message: "We couldn’t reach the server. Check your connection and try again.", retryable: true } };
     }
-    await refresh();
+    const refreshed = await refresh();
     setOverride(key, null);
+    // No new server view (e.g. the presentation is being deleted): the attempt's own answer stays.
+    if (!refreshed) setOverride(key, { ...outcome, settled: false });
+    else if (outcome.phase === "needs_retry" && outcome.error) setOverride(key, { ...outcome, settled: true });
   }
 
   async function retry(key: string) {
@@ -129,12 +145,13 @@ export function PresentationStatusView({ initial }: { initial: PresentationDocum
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout>;
     const tick = async () => {
-      if (cancelled || polls >= MAX_POLLS) return;
+      if (cancelled) return;
       polls += 1;
       await refresh();
-      if (!cancelled) timer = setTimeout(tick, POLL_INTERVAL_MS);
+      const delay = pollDelay(polls);
+      if (!cancelled && delay !== null) timer = setTimeout(tick, delay);
     };
-    timer = setTimeout(tick, POLL_INTERVAL_MS);
+    timer = setTimeout(tick, pollDelay(0) ?? 0);
     return () => {
       cancelled = true;
       clearTimeout(timer);

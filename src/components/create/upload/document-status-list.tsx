@@ -1,15 +1,15 @@
 "use client";
 
-import { useRef, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { CircleAlert, CircleCheck, Clock, FileText, LoaderCircle, RefreshCw, RotateCcw, UploadCloud } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { formatFileSize } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
-import type { FilePhase, FileProgress } from "./upload-state";
+import { cooldownText, type FilePhase, type FileProgress } from "./upload-state";
 
-export type StatusRow = Pick<FileProgress, "key" | "name" | "size" | "phase" | "uploadedBytes" | "error" | "retry"> & {
+export type StatusRow = Pick<FileProgress, "key" | "name" | "size" | "phase" | "uploadedBytes" | "error" | "retry" | "retryAt"> & {
   /** Present when the server has extracted text. */
   extract?: { charCount: number; pageCount: number | null; isTruncated: boolean };
   fileType?: "pdf" | "docx";
@@ -45,18 +45,35 @@ export function DocumentStatusList({ rows, onRetry, onReupload, disabled, labell
   );
 }
 
+/**
+ * Current time, updated once a second while a cooldown runs. The visible text changes, but it is
+ * not a live region: only the end of the cooldown is announced, once.
+ */
+function useCooldown(retryAt: number | undefined) {
+  const [now, setNow] = useState(() => Date.now());
+  const active = retryAt !== undefined && retryAt > now;
+  useEffect(() => {
+    if (retryAt === undefined) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [retryAt, active]);
+  return { waiting: active, text: active ? cooldownText(retryAt, now) : "" };
+}
+
 function DocumentStatusItem({ row, onRetry, onReupload, disabled }: { row: StatusRow } & Omit<DocumentStatusListProps, "rows" | "labelledBy">) {
   const ui = PHASE_UI[row.phase];
   const Icon = ui.icon;
   const percent = row.size > 0 ? Math.round((row.uploadedBytes / row.size) * 100) : 0;
   const messageId = `doc-${row.key}-message`;
   const inputRef = useRef<HTMLInputElement>(null);
-  const label = row.phase === "uploading" ? `${ui.label} ${percent}%` : row.phase === "waiting" && onReupload && row.retry === "upload" ? "Waiting for upload" : ui.label;
+  const cooldown = useCooldown(row.retry === "process" ? row.retryAt : undefined);
+  const phaseLabel = cooldown.waiting ? "Waiting to retry" : ui.label;
+  const label = row.phase === "uploading" ? `${ui.label} ${percent}%` : row.phase === "waiting" && onReupload && row.retry === "upload" ? "Waiting for upload" : phaseLabel;
 
   let action: ReactNode = null;
   if (row.retry === "process" && onRetry) {
     action = (
-      <Button type="button" variant="outline" size="sm" disabled={disabled} onClick={() => onRetry(row.key)} aria-describedby={messageId}>
+      <Button type="button" variant="outline" size="sm" disabled={disabled || cooldown.waiting} onClick={() => onRetry(row.key)} aria-describedby={messageId}>
         <RotateCcw data-icon="inline-start" />
         Try again<span className="sr-only">: {row.name}</span>
       </Button>
@@ -137,7 +154,10 @@ function DocumentStatusItem({ row, onRetry, onReupload, disabled }: { row: Statu
         ) : row.error ? (
           <p className={cn("flex gap-1.5 text-sm", row.phase === "failed" ? "text-destructive" : "text-warning-foreground")}>
             <CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-            {row.error.message}
+            <span>
+              {row.error.message}
+              {cooldown.text ? ` ${cooldown.text}` : ""}
+            </span>
           </p>
         ) : row.phase === "waiting" && row.retry === "upload" ? (
           <p className="text-sm text-muted-foreground">This file was registered, but its upload didn’t finish.</p>
@@ -147,6 +167,10 @@ function DocumentStatusItem({ row, onRetry, onReupload, disabled }: { row: Statu
           <span />
         )}
         {action ? <div className="shrink-0">{action}</div> : null}
+        {/* Announced once, when the cooldown is over; never every second. */}
+        <span role="status" className="sr-only">
+          {row.retry === "process" && row.retryAt !== undefined && !cooldown.waiting ? `You can try again now: ${row.name}` : ""}
+        </span>
       </div>
     </li>
   );

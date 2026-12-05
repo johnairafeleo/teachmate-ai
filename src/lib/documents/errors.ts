@@ -42,6 +42,7 @@ export type ExtractionErrorReason =
   | "unexpected"
   // isolated (worker_threads) extraction
   | "worker_start"
+  | "worker_not_ready"
   | "worker_timeout"
   | "worker_crash"
   | "worker_exit"
@@ -54,15 +55,31 @@ export type ExtractionErrorReason =
   | "memory_growth"
   | "memory_busy";
 
+/** Measurements of one extraction (numbers only, never document data). For logs. */
+export type WorkerMetrics = {
+  /** Wall time since the worker was created. */
+  wallMs: number;
+  /** The worker thread's own CPU time, or null when no reading arrived. */
+  cpuMs: number | null;
+  /** cpuMs / wallMs. A low value means the worker was starved or stalled, not that it was slow. */
+  cpuRatio: number | null;
+  /** How old the last CPU reading was when the extraction ended. */
+  sampleAgeMs: number | null;
+  samples: number;
+};
+
 export class ExtractionError extends Error {
   readonly code: ExtractionErrorCode;
   readonly reason: ExtractionErrorReason | undefined;
+  /** Present when a worker had started the job. */
+  readonly metrics: WorkerMetrics | undefined;
 
-  constructor(code: ExtractionErrorCode, reason?: ExtractionErrorReason) {
+  constructor(code: ExtractionErrorCode, reason?: ExtractionErrorReason, metrics?: WorkerMetrics) {
     super(MESSAGES[code]);
     this.name = "ExtractionError";
     this.code = code;
     this.reason = reason;
+    this.metrics = metrics;
   }
 }
 

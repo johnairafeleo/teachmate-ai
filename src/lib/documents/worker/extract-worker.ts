@@ -35,6 +35,7 @@ port.once("message", async (request: WorkerRequest) => {
   }
   port.postMessage(response);
 });
+port.postMessage({ ready: true }); // everything is loaded and the job listener is attached
 
 function isPlainReason(reason: string | undefined): reason is NonNullable<Extract<WorkerResponse, { ok: false }>["reason"]> {
   return typeof reason === "string" && !reason.startsWith("worker_") && reason !== "aborted";

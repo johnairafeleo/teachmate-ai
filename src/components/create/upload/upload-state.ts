@@ -30,7 +30,20 @@ export type FileProgress = {
   uploadedBytes: number;
   error?: SafeMessage;
   retry: RetryKind;
+  /** Epoch ms before which the server will refuse another attempt (cooldown). */
+  retryAt?: number;
 };
+
+type PhaseFields = Pick<FileProgress, "phase" | "error" | "retry" | "retryAt">;
+
+/** A `processing` file nobody has touched for 2 minutes; the server decides whether it may be retried. */
+export const STALE_MESSAGE: SafeMessage = {
+  code: "SERVER_BUSY",
+  message: "Reading this file was interrupted. Your upload is safe — you can try again.",
+  retryable: true,
+};
+
+const retryAtFrom = (seconds: number | undefined, now: number) => (seconds && seconds > 0 ? now + seconds * 1000 : undefined);
 
 export type RunPhase = "idle" | "creating" | "active" | "draft_failed";
 
@@ -53,13 +66,13 @@ export type UploadAction =
   | { type: "upload_failed"; key: string; error: SafeMessage }
   | { type: "process_started"; key: string }
   | { type: "process_result"; key: string; result: { ok: true; data: ProcessResult } | { ok: false; error: SafeMessage } }
-  | { type: "status_sync"; documents: Pick<DocumentStatusView, "documentId" | "status" | "error">[] }
+  | { type: "status_sync"; documents: Pick<DocumentStatusView, "documentId" | "status" | "error" | "retry">[] }
   | { type: "reset" };
 
 export const INITIAL_RUN: UploadRun = { phase: "idle", files: [] };
 
 /** Map a server ProcessResult (or request-level error) to a UI phase + retry. */
-export function phaseFromProcessResult(result: { ok: true; data: ProcessResult } | { ok: false; error: SafeMessage }): Pick<FileProgress, "phase" | "error" | "retry"> {
+export function phaseFromProcessResult(result: { ok: true; data: ProcessResult } | { ok: false; error: SafeMessage }, now: number = Date.now()): PhaseFields {
   if (!result.ok) {
     return result.error.retryable
       ? { phase: "needs_retry", error: pick(result.error), retry: "process" }
@@ -79,12 +92,12 @@ export function phaseFromProcessResult(result: { ok: true; data: ProcessResult }
       // The server found no uploaded object: the upload itself must be repeated.
       return { phase: "needs_retry", error: error ? pick(error) : undefined, retry: "upload" };
     case "uploaded":
-      return { phase: "needs_retry", error: error ? pick(error) : undefined, retry: error?.retryable === false ? null : "process" };
+      return { phase: "needs_retry", error: error ? pick(error) : undefined, retry: error?.retryable === false ? null : "process", retryAt: retryAtFrom(result.data.retryAfterSeconds, now) };
   }
 }
 
 /** Map a status-page document row to a UI phase + retry (no file in memory → upload retry = re-select). */
-export function phaseFromStatusView(doc: Pick<DocumentStatusView, "status" | "error">): Pick<FileProgress, "phase" | "error" | "retry"> {
+export function phaseFromStatusView(doc: Pick<DocumentStatusView, "status" | "error" | "retry">, now: number = Date.now()): PhaseFields {
   switch (doc.status) {
     case "ready":
       return { phase: "ready", error: undefined, retry: null };
@@ -92,12 +105,32 @@ export function phaseFromStatusView(doc: Pick<DocumentStatusView, "status" | "er
     case "deleting":
       return { phase: "failed", error: doc.error ? pick(doc.error) : undefined, retry: null };
     case "processing":
-      return { phase: "processing", error: undefined, retry: null };
+      return doc.retry?.stale && doc.retry.allowed
+        ? { phase: "needs_retry", error: STALE_MESSAGE, retry: "process" }
+        : { phase: "processing", error: undefined, retry: null };
     case "pending_upload":
       return { phase: "waiting", error: undefined, retry: "upload" };
     case "uploaded":
-      return { phase: "needs_retry", error: undefined, retry: "process" };
+      return { phase: "needs_retry", error: doc.error ? pick(doc.error) : undefined, retry: "process", retryAt: retryAtFrom(doc.retry?.afterSeconds, now) };
   }
+}
+
+/** Polls at 3 s for about two minutes, then at 15 s until a stuck file would be reported as stale. */
+export function pollDelay(polls: number): number | null {
+  if (polls < 40) return 3_000;
+  return polls < 52 ? 15_000 : null;
+}
+
+/** Text for a cooldown. Seconds and minutes are relative; hours become a clock time. */
+export function cooldownText(retryAt: number, now: number): string {
+  const seconds = Math.ceil((retryAt - now) / 1000);
+  if (seconds <= 0) return "";
+  if (seconds < 60) return `You can try again in ${seconds} second${seconds === 1 ? "" : "s"}.`;
+  if (seconds < 3600) {
+    const minutes = Math.ceil(seconds / 60);
+    return `You can try again in about ${minutes} minute${minutes === 1 ? "" : "s"}.`;
+  }
+  return `You can try again after ${new Date(retryAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}.`;
 }
 
 const pick = (error: SafeMessage): SafeMessage => ({ code: error.code, message: error.message, retryable: error.retryable });
@@ -144,7 +177,7 @@ export function uploadReducer(run: UploadRun, action: UploadAction): UploadRun {
     case "upload_failed":
       return updateFile(run, action.key, { phase: action.error.retryable ? "upload_failed" : "failed", error: pick(action.error), retry: action.error.retryable ? "upload" : null });
     case "process_started":
-      return updateFile(run, action.key, { phase: "processing", error: undefined, retry: null });
+      return updateFile(run, action.key, { phase: "processing", error: undefined, retry: null, retryAt: undefined });
     case "process_result":
       return updateFile(run, action.key, phaseFromProcessResult(action.result));
     case "status_sync": {

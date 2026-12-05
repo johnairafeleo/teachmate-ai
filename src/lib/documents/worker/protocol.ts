@@ -4,9 +4,13 @@ import { EXTRACTION_LIMITS } from "../limits.ts";
 
 /**
  * Messages between the request thread and an extraction worker. The parent sends only bytes and
- * plain parameters (never clients, credentials or env); the worker answers with exactly one
- * message, which the parent validates before using.
+ * plain parameters (never clients, credentials or env). The worker first sends exactly one
+ * `{ ready: true }` once its code has loaded (the parent sends the file only after that), then
+ * answers with exactly one message, which the parent validates before using.
  */
+
+/** Distinguishes "the worker never started" (infrastructure) from "the worker was lost". */
+export const workerReadySchema = z.object({ ready: z.literal(true) }).strict();
 
 export type WorkerRequest = {
   /** Owned by the worker after a transfer. */

@@ -20,7 +20,10 @@ const SERVICE_MESSAGES = {
   STORAGE_UNAVAILABLE: "We couldn’t read the uploaded file right now. Please try again in a moment.",
   PROCESSING_IN_PROGRESS: "This file is still being processed.",
   SERVER_BUSY: "Our servers are busy right now, so this file wasn’t read yet. Your upload is safe — use Try again in a moment.",
-  // Permanent: the file was handed back twice after server memory pressure and failed a third time.
+  /** `uploaded`, but the database will not let it be claimed yet (retry_after). */
+  RETRY_COOLDOWN: "We’re pausing before reading this file again. Your upload is safe.",
+  DELETING: "This presentation is being deleted, so its files can’t be read any more.",
+  // Only stored by app/database versions before migration 0900 (memory releases no longer fail).
   SERVER_CAPACITY: "We couldn’t read this file because our servers stayed too busy after several attempts. Please upload it again later.",
   // Overrides the extraction engine's file-specific wording for service-level failures.
   INTERNAL_ERROR: "Something went wrong on our side. Please try again in a moment.",
@@ -30,7 +33,7 @@ export type ServiceOnlyErrorCode = keyof typeof SERVICE_MESSAGES;
 export type DocumentErrorCode = ServiceOnlyErrorCode | ExtractionErrorCode;
 
 /** Conditions where trying the same request again later can succeed. */
-const RETRYABLE = new Set<DocumentErrorCode>(["UPLOAD_INCOMPLETE", "STORAGE_UNAVAILABLE", "PROCESSING_IN_PROGRESS", "SERVER_BUSY", "INTERNAL_ERROR"]);
+const RETRYABLE = new Set<DocumentErrorCode>(["UPLOAD_INCOMPLETE", "STORAGE_UNAVAILABLE", "PROCESSING_IN_PROGRESS", "SERVER_BUSY", "RETRY_COOLDOWN", "INTERNAL_ERROR"]);
 
 export type SafeError = { code: DocumentErrorCode; message: string; retryable: boolean; fields?: string[] };
 

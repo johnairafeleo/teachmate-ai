@@ -43,7 +43,9 @@ function intercept(match: (url: string, method: string) => boolean, rule: Rule):
     return new Response(JSON.stringify(rule.body), { status: rule.status, headers: { "content-type": "application/json" } });
   };
 }
-const isFailRpc = (url: string) => url.includes("/rest/v1/rpc/svc_fail_document");
+// Every failure-recording RPC (migration 0800): token-scoped, pre-claim (expected state) and abandoned recovery.
+const FAIL_RPCS = ["svc_fail_document_attempt", "svc_fail_unclaimed_document", "svc_recover_abandoned_processing"];
+const isFailRpc = (url: string) => FAIL_RPCS.some((name) => new URL(url).pathname.endsWith(`/rest/v1/rpc/${name}`));
 const isObjectGet = (url: string, method: string) => method === "GET" && url.includes("/storage/v1/object/");
 
 /** Real Storage error bodies (shapes observed on the hosted project in the 005.4.1 probe). */
@@ -140,7 +142,15 @@ after(async () => {
   assert.deepEqual(leftovers, { documents: 0, ledger: 0, users: 0, objects: 0 });
 });
 
-describe("svc_fail_document failure injection", () => {
+/** The database's cooldown after a handed-back attempt (15 s the first time). */
+async function waitCooldown(id: string) {
+  const { data } = await admin.from("source_documents").select("retry_after").eq("id", id).single();
+  const left = data?.retry_after ? Date.parse(data.retry_after as string) - Date.now() : 0;
+  assert.ok(left < 60_000, "short cooldown");
+  await new Promise((resolve) => setTimeout(resolve, Math.max(0, left) + 2_000));
+}
+
+describe("failure-recording RPC injection", () => {
   test("after the claim: unrecorded failure → retryable INTERNAL_ERROR, nothing deleted; a later call completes it", async () => {
     const U = await makeUser();
     const target = await draftOne(U, "broken.pdf", garbagePdf().length);
@@ -163,14 +173,15 @@ describe("svc_fail_document failure injection", () => {
     // 2 minutes ago (its own clock), even when the app thinks it is stale.
     await new Promise((resolve) => setTimeout(resolve, 3000));
     const early = await processDocument(ctx(U, {}, { staleProcessingMs: 1 }), target.documentId);
-    assert.ok(!early.ok && early.error.code === "INTERNAL_ERROR" && early.error.retryable, `live attempt not failed early: ${JSON.stringify(early)}`);
+    assert.ok(early.ok && early.data.status === "processing" && early.data.error?.code === "PROCESSING_IN_PROGRESS", `live attempt not recovered early: ${JSON.stringify(early)}`);
     assert.equal((await status(target.documentId)).processing_status, "processing");
     assert.ok(await objectExists(target.storagePath), "object kept while the attempt may be live");
 
     await new Promise((resolve) => setTimeout(resolve, 2 * 60_000 + 5_000)); // past the database's 2-minute window
     const recovered = await processDocument(ctx(U, {}, { staleProcessingMs: 1 }), target.documentId);
+    // One click: recovered to uploaded, claimed again, and the file's own problem is recorded this time.
     assert.ok(recovered.ok && recovered.data.status === "failed", JSON.stringify(recovered));
-    assert.equal(recovered.data.error?.code, "INTERNAL_ERROR");
+    assert.equal(recovered.data.error?.code, "MALFORMED_DOCUMENT");
     assert.equal(recovered.data.cleanupPending, undefined);
     assert.equal(await objectExists(target.storagePath), false, "deleted only after the failure was recorded");
 
@@ -178,7 +189,7 @@ describe("svc_fail_document failure injection", () => {
     assert.ok(again.ok && again.data.status === "failed", "idempotent");
   });
 
-  test("before the claim (confirmed-missing object): unrecorded failure → retryable; retry records UPLOAD_MISSING", async () => {
+  test("confirmed-missing object: recorded as UPLOAD_MISSING by the claimed attempt; unrecorded → retryable, nothing changed", async () => {
     const U = await makeUser();
     const target = await draftOne(U, "vanishing.pdf", goodPdf().length);
     await upload(U, target, goodPdf());
@@ -186,6 +197,7 @@ describe("svc_fail_document failure injection", () => {
     const noDownloads = await client(U, intercept(isObjectGet, "reject"));
     const verified = await processDocument(ctx(U, { db: noDownloads }), target.documentId);
     assert.ok(verified.ok && verified.data.status === "uploaded" && verified.data.error?.code === "STORAGE_UNAVAILABLE");
+    await waitCooldown(target.documentId); // the failed download handed the attempt back
     // The object really disappears.
     await retrying(() => admin.storage.from(SOURCE_BUCKET).remove([target.storagePath]), hasError);
     assert.equal(await objectExists(target.storagePath), false);
@@ -193,11 +205,15 @@ describe("svc_fail_document failure injection", () => {
     const failingAdmin = createClient(URL_, SECRET, { ...noPersist, global: { fetch: intercept(isFailRpc, "reject") } });
     const unrecorded = await processDocument(ctx(U, { admin: failingAdmin }), target.documentId);
     assert.ok(!unrecorded.ok && unrecorded.error.code === "INTERNAL_ERROR" && unrecorded.error.retryable, JSON.stringify(unrecorded));
-    assert.equal((await status(target.documentId)).processing_status, "uploaded", "unchanged");
+    assert.equal((await status(target.documentId)).processing_status, "processing", "still our attempt; recovery takes it later");
 
-    const retry = await processDocument(ctx(U), target.documentId);
-    assert.ok(retry.ok && retry.data.status === "failed" && retry.data.error?.code === "UPLOAD_MISSING", JSON.stringify(retry));
-    assert.equal((await status(target.documentId)).processing_error, "UPLOAD_MISSING");
+    const other = await draftOne(U, "vanished.pdf", goodPdf().length);
+    await upload(U, other, goodPdf());
+    assert.equal((await admin.rpc("svc_mark_document_verified", { p_user_id: U.id, p_document_id: other.documentId })).error, null);
+    await retrying(() => admin.storage.from(SOURCE_BUCKET).remove([other.storagePath]), hasError);
+    const recorded = await processDocument(ctx(U), other.documentId);
+    assert.ok(recorded.ok && recorded.data.status === "failed" && recorded.data.error?.code === "UPLOAD_MISSING", JSON.stringify(recorded));
+    assert.equal((await status(other.documentId)).processing_error, "UPLOAD_MISSING");
   });
 
   test("lost response (RPC committed, reply lost) → fresh read confirms `failed`, then cleanup", async () => {
@@ -221,6 +237,7 @@ describe("Storage download error classification", () => {
     assert.ok(result.ok && result.data.status === "uploaded" && result.data.error?.code === "STORAGE_UNAVAILABLE", JSON.stringify(result));
     assert.ok(logs.some((l) => l.event === "storage.download_unreadable" && l.fields.confirmed === "present"));
     assert.ok(await objectExists(target.storagePath), "object kept");
+    await waitCooldown(target.documentId);
     const retry = await processDocument(ctx(U), target.documentId);
     assert.ok(retry.ok && retry.data.status === "ready", JSON.stringify(retry));
   });
@@ -235,6 +252,7 @@ describe("Storage download error classification", () => {
       assert.ok(result.ok && result.data.status === "uploaded" && result.data.error?.code === "STORAGE_UNAVAILABLE" && result.data.error.retryable, JSON.stringify(result));
       assert.equal((await status(target.documentId)).processing_status, "uploaded");
       assert.ok(await objectExists(target.storagePath), "object kept");
+      await waitCooldown(target.documentId);
       const retry = await processDocument(ctx(U), target.documentId);
       assert.ok(retry.ok && retry.data.status === "ready", JSON.stringify(retry));
     });
