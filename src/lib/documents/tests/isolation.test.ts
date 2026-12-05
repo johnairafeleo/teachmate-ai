@@ -1,12 +1,23 @@
 import assert from "node:assert/strict";
-import { after, before, describe, test } from "node:test";
+import { after, before, beforeEach, describe, test } from "node:test";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 
 import { ExtractionError } from "../errors.ts";
 import { extractDocument } from "../extract.ts";
 import { acquireExtractionSlot, extractDocumentIsolated, extractionSlotsInUse, hasMemoryForExtraction, MEMORY_LIMITS, MemoryPressureError, WORKER_LIMITS, type MemoryLimits } from "../isolated-extract.ts";
+import { phasedMemory } from "./fake-memory.ts";
 import { densePdfPage, documentXml, flateBombPdf, LESSON, makeDocx, makePdf, mutate, numberedPages, para, prng, rejectsWith } from "./fixtures.ts";
 
 const FAULT = new URL("./fault-worker.ts", import.meta.url);
+/** Workers that fail before the ready message. */
+const script = (code: string) => new URL(`data:text/javascript,${encodeURIComponent(code)}`);
+const STARTUP = {
+  throws: script("throw new Error('simulated startup failure')"),
+  exits: script("process.exit(4)"),
+  silent: script("setInterval(() => {}, 60000)"),
+  wrong: script("import { parentPort } from 'node:worker_threads'; parentPort.postMessage({ ok: true }); setInterval(() => {}, 60000)"),
+};
 const MiB = 1024 * 1024;
 const cmd = (text: string) => new TextEncoder().encode(text.padEnd(64, " "));
 const fault = (text: string, options: Parameters<typeof extractDocumentIsolated>[2] = {}) =>
@@ -147,9 +158,29 @@ describe("worker failures map to fixed errors", () => {
     const error = await rejectsWith(fault("OOM", { deadlineMs: 15_000, resourceLimits: { maxOldGenerationSizeMb: 48, maxYoungGenerationSizeMb: 8 } }), "LIMITS_EXCEEDED");
     assert.equal(error.reason, "worker_memory");
   });
-  test("worker that cannot start → INTERNAL_ERROR (worker_crash/exit/start)", async () => {
-    const error = await rejectsWith(extractDocumentIsolated(cmd("x"), "pdf", { workerUrl: new URL("./does-not-exist.ts", import.meta.url) }), "INTERNAL_ERROR");
-    assert.ok(["worker_start", "worker_crash", "worker_exit"].includes(String(error.reason)), String(error.reason));
+  test("startup failures (before the ready message) are told apart from a lost worker", async () => {
+    for (const url of [new URL("./does-not-exist.ts", import.meta.url), STARTUP.throws, STARTUP.exits]) {
+      const error = await rejectsWith(extractDocumentIsolated(cmd("x"), "pdf", { workerUrl: url }), "INTERNAL_ERROR");
+      assert.equal(error.reason, "worker_start", url.href);
+      assert.equal(error.metrics, undefined, "never got the job");
+    }
+    const silent = await rejectsWith(extractDocumentIsolated(cmd("x"), "pdf", { workerUrl: STARTUP.silent, deadlineMs: 200 }), "TIMEOUT");
+    assert.equal(silent.reason, "worker_not_ready");
+    assert.equal((await rejectsWith(extractDocumentIsolated(cmd("x"), "pdf", { workerUrl: STARTUP.wrong }), "INTERNAL_ERROR")).reason, "worker_protocol");
+    assert.equal(extractionSlotsInUse(), 0);
+  });
+  test("the file is not sent (or detached) before the worker is ready", async () => {
+    const bytes = new Uint8Array(makePdf([[LESSON]]));
+    await rejectsWith(extractDocumentIsolated(bytes, "pdf", { workerUrl: STARTUP.throws, transfer: true }), "INTERNAL_ERROR");
+    assert.ok(bytes.byteLength > 0, "still ours");
+  });
+  test("a timeout carries CPU metrics: busy worker high, stalled worker low", async () => {
+    const busy = await rejectsWith(fault("HANG", { deadlineMs: 1500 }), "TIMEOUT");
+    assert.ok(busy.metrics && busy.metrics.cpuMs !== null && busy.metrics.cpuRatio !== null && busy.metrics.samples > 0, JSON.stringify(busy.metrics));
+    assert.ok(busy.metrics.sampleAgeMs !== null && busy.metrics.wallMs >= 1500, JSON.stringify(busy.metrics));
+    const stalled = await rejectsWith(fault("STALL", { deadlineMs: 1500 }), "TIMEOUT");
+    assert.ok(stalled.metrics?.cpuMs !== null && (stalled.metrics?.cpuRatio ?? 1) < 0.5, JSON.stringify(stalled.metrics));
+    console.log(`  timeout metrics: busy ${JSON.stringify(busy.metrics)}; stalled ${JSON.stringify(stalled.metrics)}`);
   });
   test("parent cancellation (AbortSignal) terminates the worker", async () => {
     const controller = new AbortController();
@@ -318,7 +349,11 @@ describe("memory watchdog (process RSS; worker heap limits do not cover ArrayBuf
   test("absolute ceiling: RSS above it terminates a busy worker, whatever the growth", async () => {
     // Growth cap disabled, so only the absolute ceiling can fire. The worker busy-waits 10 s and
     // allocates almost nothing itself, so the kill is attributed to SHARED pressure.
-    const memory = limits({ maxGrowthBytes: Number.MAX_SAFE_INTEGER, readRss: steppedRss(600 * MiB, 1300 * MiB, 150) });
+    const realStats = async (worker: unknown) => {
+      const stats = await (worker as { getHeapStatistics(): Promise<{ used_heap_size: number; external_memory: number }> }).getHeapStatistics();
+      return stats.used_heap_size + stats.external_memory;
+    };
+    const memory = { ...phasedMemory({ spike: "extraction", lowBytes: 600 * MiB, highBytes: 1300 * MiB, workerBytes: realStats }), maxGrowthBytes: Number.MAX_SAFE_INTEGER };
     const started = Date.now();
     const error = await rejectsShared(fault("SLOW:10000", { deadlineMs: 15_000, memory }));
     assert.equal(error.trigger, "process_memory");
@@ -389,9 +424,8 @@ describe("memory watchdog (process RSS; worker heap limits do not cover ArrayBuf
     await extractDocumentIsolated(makePdf([[LESSON]]), "pdf");
     await rejectsWith(fault("HANG", { deadlineMs: 100 }), "TIMEOUT");
     await rejectsShared(fault("SLOW:5000", { memory: limits({ readRss: steppedRss(100 * MiB, 2000 * MiB, 50) }) }));
-    // 400 ms: the worker must be online and have reported a sample before the (fake) kill.
-    await rejectsWith(fault("SLOW:5000", { memory: limits({ readRss: steppedRss(100 * MiB, 2000 * MiB, 400), readWorkerBytes: async () => 300 * MiB }) }), "LIMITS_EXCEEDED");
-    await rejectsShared(fault("SLOW:5000", { memory: limits({ readRss: steppedRss(100 * MiB, 2000 * MiB, 50), readWorkerBytes: () => Promise.reject(new Error("stats down")) }) }));
+    await rejectsWith(fault("SLOW:5000", { memory: phasedMemory({ spike: "extraction", workerBytes: 300 * MiB }) }), "LIMITS_EXCEEDED");
+    await rejectsShared(fault("SLOW:5000", { memory: phasedMemory({ spike: "extraction", stats: "unavailable" }) }));
     await rejectsWith(fault("CRASH"), "INTERNAL_ERROR");
     await rejectsWith(fault("x", { memory: limits({ readRss: () => 2000 * MiB }) }), "TIMEOUT");
     await new Promise((r) => setTimeout(r, 100));
@@ -400,7 +434,13 @@ describe("memory watchdog (process RSS; worker heap limits do not cover ArrayBuf
   });
 });
 
+/** Collect garbage of earlier tests: some allocate hundreds of MiB in this process on purpose, and the real admission limit (768 MiB RSS) must not see it. */
+setFlagsFromString("--expose-gc");
+const collectGarbage = runInNewContext("gc") as () => void;
+
 describe("memory attribution (worker.getHeapStatistics: used_heap_size + external_memory)", () => {
+  beforeEach(() => collectGarbage());
+
   test("the real worker exposes its own memory while parsing synchronously (bomb: ≥ 256 MiB before the kill → LIMITS_EXCEEDED)", async () => {
     // Default limits: the 512 MiB growth limit fires; the worker's own stats passed 256 MiB first.
     const error = await rejectsWith(extractDocumentIsolated(flateBombPdf(1024), "pdf", { deadlineMs: 30_000 }), "LIMITS_EXCEEDED");
@@ -430,7 +470,6 @@ describe("memory attribution (worker.getHeapStatistics: used_heap_size + externa
     // The worker busy-waits (owns ~10–30 MiB); the PARENT keeps allocating real memory (up to
     // 640 MiB, so garbage from earlier tests being collected meanwhile can't hide it) and the
     // growth limit is lowered to 128 MiB, so the real RSS watchdog fires on the parent's growth.
-    global.gc?.();
     const keep: Uint8Array[] = [];
     const timer = setInterval(() => { if (keep.length < 40) keep.push(new Uint8Array(16 * MiB).fill(1)); }, 20);
     try {
@@ -446,18 +485,16 @@ describe("memory attribution (worker.getHeapStatistics: used_heap_size + externa
   });
 
   test("threshold: worker peak ≥ documentAttributionBytes → LIMITS_EXCEEDED; below → MemoryPressureError (measured)", async () => {
-    const kill = steppedRss(100 * MiB, 2000 * MiB, 120);
-    const doc = limits({ readRss: kill, readWorkerBytes: async () => 256 * MiB });
+    const doc = phasedMemory({ spike: "extraction", workerBytes: 256 * MiB });
     assert.equal((await rejectsWith(fault("SLOW:5000", { memory: doc }), "LIMITS_EXCEEDED")).reason, "process_memory");
-    const shared = await rejectsShared(fault("SLOW:5000", { memory: limits({ readRss: steppedRss(100 * MiB, 2000 * MiB, 120), readWorkerBytes: async () => 256 * MiB - 1 }) }));
+    const shared = await rejectsShared(fault("SLOW:5000", { memory: phasedMemory({ spike: "extraction", workerBytes: 256 * MiB - 1 }) }));
     assert.equal(shared.attribution, "measured");
     assert.equal(shared.workerPeakBytes, 256 * MiB - 1);
   });
 
   test("the PEAK counts: a worker that reached 300 MiB earlier and dropped is still blamed", async () => {
-    let calls = 0;
-    const readWorkerBytes = async () => (calls++ === 2 ? 300 * MiB : 20 * MiB);
-    await rejectsWith(fault("SLOW:5000", { memory: limits({ readRss: steppedRss(100 * MiB, 2000 * MiB, 200), readWorkerBytes }) }), "LIMITS_EXCEEDED");
+    const workerBytes = async (_worker: unknown, sample: number) => (sample === 2 ? 300 * MiB : 20 * MiB);
+    await rejectsWith(fault("SLOW:5000", { memory: phasedMemory({ spike: "extraction", workerBytes, minSamples: 4 }) }), "LIMITS_EXCEEDED");
   });
 
   test("statistics unavailable (every call rejects, or never answers) → shared pressure, attribution 'unavailable'; watchdog unaffected", async () => {

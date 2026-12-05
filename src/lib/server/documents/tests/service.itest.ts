@@ -398,6 +398,9 @@ describe("processing", () => {
       assert.equal(result.data.error?.retryable, true);
       assert.equal((await row(target.documentId)).processing_status, "uploaded", "left retryable, not stranded in processing");
       assert.ok(await objectExists(target.storagePath), "object kept");
+      // Handed back behind a 15 s cooldown (migration 0900), then it works again.
+      assert.ok((result.data.retryAfterSeconds ?? 0) > 0, JSON.stringify(result));
+      await new Promise((resolve) => setTimeout(resolve, (result.data.retryAfterSeconds ?? 0) * 1000 + 2_000));
       const retry = await processSettled(A, target.documentId);
       assert.ok(retry.ok && retry.data.status === "ready", `${mode} retry: ${JSON.stringify(retry)}`);
     }

@@ -2,6 +2,7 @@
  * TEST-ONLY fault-injection worker (never referenced by production code). The behaviour is
  * selected by the first bytes of the input:
  *   HANG        synchronous infinite loop (only termination can stop it)
+ *   STALL       never replies and uses no CPU
  *   CRASH       uncaught exception
  *   EXIT        process.exit(3) without replying
  *   INVALID:n   protocol violations (several shapes)
@@ -21,6 +22,10 @@ port.once("message", (request: { bytes: ArrayBuffer; kind: string; mimeType: str
     for (;;) {
       // burn CPU forever
     }
+  }
+  if (command.startsWith("STALL")) {
+    setInterval(() => {}, 60_000); // stays alive, does nothing
+    return;
   }
   if (command.startsWith("CRASH")) throw new Error("simulated crash");
   if (command.startsWith("EXIT")) process.exit(3);
@@ -61,3 +66,4 @@ port.once("message", (request: { bytes: ArrayBuffer; kind: string; mimeType: str
   }
   port.postMessage(valid("noop"));
 });
+port.postMessage({ ready: true });

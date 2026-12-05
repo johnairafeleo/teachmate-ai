@@ -1,14 +1,24 @@
 -- TeachMate AI - 8: retryable document processing (attempt tokens + bounded memory-pressure releases)
--- Design: TASK 005.7.4, approved in TASK 005.7.6. Do not edit after it is applied; fix forward.
+-- Design: TASK 005.7.4 / 005.7.6.1, approved in TASK 005.7.6 / 005.7.6.2. Do not edit after it is
+-- applied; fix forward.
 --
--- Every claim issues a fresh processing_attempt token. Save, fail and release of an ACTIVE attempt
--- require that token, so a stale request (an old app instance, a lost response, a killed function)
--- can never change a newer attempt. A worker terminated because of SHARED process memory pressure
--- releases the document back to `uploaded` (retryable), at most twice per document; the third
--- time it fails permanently with SERVER_CAPACITY.
+-- Attempts
+--   * Legacy attempts (old app instances: svc_start_document_processing) have NO token.
+--   * New attempts (svc_claim_document_processing) always get a fresh random token.
+--   * Legacy save/fail act ONLY on token-less attempts, regardless of elapsed time.
+--   * Token-scoped save/fail/release require the exact current token.
+--   * Abandoned attempts are recovered by compare-and-swap on the OBSERVED token (null = legacy).
 --
--- Quotas: `uploaded` and `processing` are both counted as stored bytes and file_size is untouched,
--- so a release changes no quota; daily usage is only charged at registration.
+-- Why a stale call can never change a newer attempt: the only ways into `uploaded` are
+-- verification (from pending_upload, one-way) and release (from a TOKEN attempt). So a token-less
+-- attempt can never be followed by another attempt, and every attempt that follows a release has
+-- a fresh token that no earlier caller can know.
+--
+-- Releases: a worker terminated under SHARED memory pressure hands the document back to `uploaded`
+-- at most twice; the third time it fails permanently with SERVER_CAPACITY.
+--
+-- Quotas: no function here changes file_size or the usage ledger; `uploaded` and `processing` both
+-- count as stored bytes, so a release changes no quota.
 
 do $$
 begin
@@ -43,11 +53,10 @@ revoke all on function public.clear_processing_attempt() from public, anon, auth
 create trigger source_documents_clear_attempt before update on public.source_documents
   for each row execute function public.clear_processing_attempt();
 
--- ---------- legacy (unscoped) functions: same signatures, now unable to touch a token attempt ----------
--- Old app instances still call these during a rolling deployment; they keep working for their own
--- token-less attempts.
+-- ---------- legacy functions (old app instances): same signatures, token-less attempts only ----------
+-- svc_start_document_processing is unchanged: it creates a token-less attempt.
 
--- Save: only a token-less (legacy) attempt. A token attempt must use svc_save_document_extract_attempt.
+-- Legacy save: only a token-less attempt.
 create or replace function public.svc_save_document_extract(
   p_user_id uuid, p_document_id uuid, p_text text, p_page_count integer,
   p_is_truncated boolean, p_extractor_version text)
@@ -70,22 +79,48 @@ begin
   update public.source_documents set processing_status = 'ready' where id = p_document_id;
 end $$;
 
--- Fail: pending_upload / uploaded as before; `processing` only for a token-less (legacy) attempt,
--- or for an ABANDONED token attempt (no change for 2 minutes by the database clock, longer than
--- the routes' 60 s maxDuration). Maintenance (15 min) and the service's stale recovery (120 s)
--- therefore still work, and can never fail a live worker's attempt.
+-- Legacy fail: only `pending_upload` (one-way: once verified it never returns, so a delayed call
+-- cannot reach a verified document) and token-less `processing`. `uploaded` is NOT accepted any
+-- more: an old instance's delayed failure must not reach a document verified or released since;
+-- old code then re-reads and answers a retryable error, and new code handles the document.
 create or replace function public.svc_fail_document(p_user_id uuid, p_document_id uuid, p_error text)
 returns void language plpgsql security invoker set search_path = '' as $$
 begin
   update public.source_documents
      set processing_status = 'failed', processing_error = left(p_error, 500)
    where id = p_document_id and user_id = p_user_id
-     and (processing_status in ('pending_upload', 'uploaded')
-          or (processing_status = 'processing'
-              and (processing_attempt is null or updated_at < now() - interval '2 minutes')));
+     and (processing_status = 'pending_upload'
+          or (processing_status = 'processing' and processing_attempt is null));
 end $$;
 
--- ---------- token-scoped functions ----------
+-- Legacy deletion start (old maintenance): only the cleanup states it ever selects. A live
+-- `uploaded` / `processing` / `ready` document can no longer be moved to `deleting` by a stale
+-- candidate. New code uses svc_begin_document_cleanup (expected-state check).
+create or replace function public.svc_begin_document_deletion(p_user_id uuid, p_document_id uuid)
+returns text language plpgsql security invoker set search_path = '' as $$
+declare v_path text; v_doc_status text; v_pres_status text; v_deleting timestamptz;
+begin
+  select d.storage_path, d.processing_status, p.status, p.deleting_at
+    into v_path, v_doc_status, v_pres_status, v_deleting
+    from public.source_documents d
+    join public.presentations p on p.id = d.presentation_id
+   where d.id = p_document_id and d.user_id = p_user_id
+     for update of d, p;
+  if not found then
+    raise exception 'document not found' using errcode = 'P0002';
+  end if;
+  if v_doc_status not in ('pending_upload', 'failed', 'deleting') then
+    raise exception 'document is not in a cleanup state' using errcode = '55000';
+  end if;
+  if v_pres_status not in ('draft', 'failed') and v_deleting is null
+     and v_doc_status not in ('pending_upload', 'failed', 'deleting') then
+    raise exception 'document is locked by generation' using errcode = '55000';
+  end if;
+  update public.source_documents set processing_status = 'deleting' where id = p_document_id;
+  return v_path;
+end $$;
+
+-- ---------- token-scoped functions (new app) ----------
 
 -- Claim (uploaded -> processing) with a fresh token. Raises 55000 when not claimable.
 create function public.svc_claim_document_processing(p_user_id uuid, p_document_id uuid)
@@ -177,18 +212,97 @@ begin
   update public.source_documents set processing_status = 'ready' where id = p_document_id;
 end $$;
 
+-- Fail a document BEFORE any claim, only in the exact state the caller observed (status and
+-- release count). A delayed call cannot land after verification, a claim or a release.
+create function public.svc_fail_unclaimed_document(
+  p_user_id uuid, p_document_id uuid, p_expected_status text, p_expected_release_count smallint, p_error text)
+returns boolean language plpgsql security invoker set search_path = '' as $$
+begin
+  if p_user_id is null or p_document_id is null or p_expected_release_count is null
+     or p_expected_status is null or p_expected_status not in ('pending_upload', 'uploaded') then
+    raise exception 'invalid expected state' using errcode = '22023';
+  end if;
+  update public.source_documents
+     set processing_status = 'failed', processing_error = left(p_error, 500)
+   where id = p_document_id and user_id = p_user_id
+     and processing_status = p_expected_status
+     and memory_release_count = p_expected_release_count;
+  return found;
+end $$;
+
+-- Recover an ABANDONED attempt: only the attempt the caller observed (token, or null for a legacy
+-- attempt) and only after 2 minutes without change by the database clock. The token comparison is
+-- what guarantees no newer attempt is touched; the age only avoids failing the observed attempt
+-- while it may still be running.
+create function public.svc_recover_abandoned_processing(
+  p_user_id uuid, p_document_id uuid, p_observed_attempt uuid, p_error text)
+returns boolean language plpgsql security invoker set search_path = '' as $$
+begin
+  if p_user_id is null or p_document_id is null then
+    raise exception 'user and document are required' using errcode = '22023';
+  end if;
+  update public.source_documents
+     set processing_status = 'failed', processing_error = left(p_error, 500)
+   where id = p_document_id and user_id = p_user_id
+     and processing_status = 'processing'
+     and processing_attempt is not distinct from p_observed_attempt
+     and updated_at < now() - interval '2 minutes';
+  return found;
+end $$;
+
+-- Start a cleanup deletion (-> deleting) only if the document is still in the state the caller
+-- observed: pending_upload (abandoned upload), failed (retention) or deleting (resume). Returns the
+-- storage path. P0002: gone; 55000: state changed / locked; 22023: invalid expected state.
+create function public.svc_begin_document_cleanup(p_user_id uuid, p_document_id uuid, p_expected_status text)
+returns text language plpgsql security invoker set search_path = '' as $$
+declare v_path text; v_doc_status text; v_pres_status text; v_deleting timestamptz;
+begin
+  if p_user_id is null or p_document_id is null or p_expected_status is null
+     or p_expected_status not in ('pending_upload', 'failed', 'deleting') then
+    raise exception 'invalid expected state' using errcode = '22023';
+  end if;
+  select d.storage_path, d.processing_status, p.status, p.deleting_at
+    into v_path, v_doc_status, v_pres_status, v_deleting
+    from public.source_documents d
+    join public.presentations p on p.id = d.presentation_id
+   where d.id = p_document_id and d.user_id = p_user_id
+     for update of d, p;
+  if not found then
+    raise exception 'document not found' using errcode = 'P0002';
+  end if;
+  if v_doc_status <> p_expected_status then
+    raise exception 'document state changed' using errcode = '55000';
+  end if;
+  if v_pres_status not in ('draft', 'failed') and v_deleting is null
+     and v_doc_status not in ('pending_upload', 'failed', 'deleting') then
+    raise exception 'document is locked by generation' using errcode = '55000';
+  end if;
+  if v_doc_status <> 'deleting' then
+    update public.source_documents set processing_status = 'deleting' where id = p_document_id;
+  end if;
+  return v_path;
+end $$;
+
 -- ---------- execute privileges: explicit for every function this file creates or replaces ----------
 -- (create or replace keeps existing grants; they are restated so this file stands on its own.)
-revoke all on function public.svc_save_document_extract(uuid, uuid, text, integer, boolean, text) from public, anon, authenticated;
-revoke all on function public.svc_fail_document(uuid, uuid, text)                                 from public, anon, authenticated;
-revoke all on function public.svc_claim_document_processing(uuid, uuid)                           from public, anon, authenticated;
-revoke all on function public.svc_release_document_processing(uuid, uuid, uuid)                   from public, anon, authenticated;
-revoke all on function public.svc_fail_document_attempt(uuid, uuid, uuid, text)                   from public, anon, authenticated;
+revoke all on function public.svc_save_document_extract(uuid, uuid, text, integer, boolean, text)          from public, anon, authenticated;
+revoke all on function public.svc_fail_document(uuid, uuid, text)                                          from public, anon, authenticated;
+revoke all on function public.svc_begin_document_deletion(uuid, uuid)                                      from public, anon, authenticated;
+revoke all on function public.svc_claim_document_processing(uuid, uuid)                                    from public, anon, authenticated;
+revoke all on function public.svc_release_document_processing(uuid, uuid, uuid)                            from public, anon, authenticated;
+revoke all on function public.svc_fail_document_attempt(uuid, uuid, uuid, text)                            from public, anon, authenticated;
 revoke all on function public.svc_save_document_extract_attempt(uuid, uuid, uuid, text, integer, boolean, text) from public, anon, authenticated;
+revoke all on function public.svc_fail_unclaimed_document(uuid, uuid, text, smallint, text)                from public, anon, authenticated;
+revoke all on function public.svc_recover_abandoned_processing(uuid, uuid, uuid, text)                     from public, anon, authenticated;
+revoke all on function public.svc_begin_document_cleanup(uuid, uuid, text)                                 from public, anon, authenticated;
 
-grant execute on function public.svc_save_document_extract(uuid, uuid, text, integer, boolean, text) to service_role;
-grant execute on function public.svc_fail_document(uuid, uuid, text)                                 to service_role;
-grant execute on function public.svc_claim_document_processing(uuid, uuid)                           to service_role;
-grant execute on function public.svc_release_document_processing(uuid, uuid, uuid)                   to service_role;
-grant execute on function public.svc_fail_document_attempt(uuid, uuid, uuid, text)                   to service_role;
+grant execute on function public.svc_save_document_extract(uuid, uuid, text, integer, boolean, text)          to service_role;
+grant execute on function public.svc_fail_document(uuid, uuid, text)                                          to service_role;
+grant execute on function public.svc_begin_document_deletion(uuid, uuid)                                      to service_role;
+grant execute on function public.svc_claim_document_processing(uuid, uuid)                                    to service_role;
+grant execute on function public.svc_release_document_processing(uuid, uuid, uuid)                            to service_role;
+grant execute on function public.svc_fail_document_attempt(uuid, uuid, uuid, text)                            to service_role;
 grant execute on function public.svc_save_document_extract_attempt(uuid, uuid, uuid, text, integer, boolean, text) to service_role;
+grant execute on function public.svc_fail_unclaimed_document(uuid, uuid, text, smallint, text)                to service_role;
+grant execute on function public.svc_recover_abandoned_processing(uuid, uuid, uuid, text)                     to service_role;
+grant execute on function public.svc_begin_document_cleanup(uuid, uuid, text)                                 to service_role;

@@ -4,10 +4,12 @@ import { describe, test } from "node:test";
 import { classifyUploadResponse } from "../storage-upload.ts";
 import {
   canStartRun,
+  cooldownText,
   INITIAL_RUN,
   isRunBusy,
   mimeHint,
   needsPolling,
+  pollDelay,
   phaseFromProcessResult,
   phaseFromStatusView,
   runSummary,
@@ -124,9 +126,41 @@ describe("server results → UI (the server decides; nothing is invented)", () =
     }
   });
 
+  test("cooldown: the server's seconds become retryAt; text is relative, hours become a clock time", () => {
+    const result = phaseFromProcessResult({ ok: true, data: { documentId: "d", status: "uploaded", error: err("RETRY_COOLDOWN", true), retryAfterSeconds: 30 } }, 1_000_000);
+    assert.equal(result.phase, "needs_retry");
+    assert.equal(result.retryAt, 1_030_000);
+    const row = phaseFromStatusView({ status: "uploaded", error: err("RETRY_COOLDOWN", true), retry: { allowed: false, afterSeconds: 90, stale: false } }, 1_000_000);
+    assert.deepEqual(row, { phase: "needs_retry", error: err("RETRY_COOLDOWN", true), retry: "process", retryAt: 1_090_000 });
+    assert.equal(cooldownText(1_001_000, 1_000_000), "You can try again in 1 second.");
+    assert.equal(cooldownText(1_030_000, 1_000_000), "You can try again in 30 seconds.");
+    assert.equal(cooldownText(1_240_000, 1_000_000), "You can try again in about 4 minutes.");
+    assert.match(cooldownText(1_000_000 + 6 * 3_600_000, 1_000_000), /^You can try again after .*\d/);
+    assert.equal(cooldownText(1_000_000, 1_000_000), "");
+  });
+
+  test("stale processing is retryable only when the server says so; deleting never is", () => {
+    const fresh = phaseFromStatusView({ status: "processing" });
+    assert.deepEqual([fresh.phase, fresh.retry], ["processing", null]);
+    const stale = phaseFromStatusView({ status: "processing", retry: { allowed: true, afterSeconds: 0, stale: true } });
+    assert.deepEqual([stale.phase, stale.retry, stale.error?.retryable], ["needs_retry", "process", true]);
+    assert.equal(needsPolling([stale]), false, "a stale file is not polled for ever");
+    const deleting = phaseFromStatusView({ status: "deleting", error: err("DELETING", false) });
+    assert.deepEqual([deleting.phase, deleting.retry], ["failed", null]);
+    const gone = phaseFromProcessResult({ ok: true, data: { documentId: "d", status: "deleting", error: err("DELETING", false) } });
+    assert.deepEqual([gone.phase, gone.retry], ["failed", null]);
+  });
+
+  test("polling is bounded: 3 s for two minutes, then 15 s, then it stops", () => {
+    assert.equal(pollDelay(0), 3_000);
+    assert.equal(pollDelay(39), 3_000);
+    assert.equal(pollDelay(40), 15_000);
+    assert.equal(pollDelay(52), null);
+  });
+
   test("memory-pressure release (uploaded + SERVER_BUSY) → manual retry only; SERVER_CAPACITY → final", () => {
     const busy = phaseFromProcessResult({ ok: true, data: { documentId: "d", status: "uploaded", error: err("SERVER_BUSY", true) } });
-    assert.deepEqual(busy, { phase: "needs_retry", error: err("SERVER_BUSY", true), retry: "process" });
+    assert.deepEqual(busy, { phase: "needs_retry", error: err("SERVER_BUSY", true), retry: "process", retryAt: undefined });
     const capacity = phaseFromProcessResult({ ok: true, data: { documentId: "d", status: "failed", error: err("SERVER_CAPACITY", false) } });
     assert.deepEqual(capacity, { phase: "failed", error: err("SERVER_CAPACITY", false), retry: null });
     // Nothing schedules a retry by itself: an uploaded file is not something to poll.
@@ -135,7 +169,7 @@ describe("server results → UI (the server decides; nothing is invented)", () =
 
   test("status page rows (refresh recovery)", () => {
     assert.deepEqual(phaseFromStatusView({ status: "pending_upload" }), { phase: "waiting", error: undefined, retry: "upload" });
-    assert.deepEqual(phaseFromStatusView({ status: "uploaded" }), { phase: "needs_retry", error: undefined, retry: "process" });
+    assert.deepEqual(phaseFromStatusView({ status: "uploaded" }), { phase: "needs_retry", error: undefined, retry: "process", retryAt: undefined });
     assert.equal(phaseFromStatusView({ status: "processing" }).phase, "processing");
     assert.equal(phaseFromStatusView({ status: "ready" }).phase, "ready");
     assert.equal(phaseFromStatusView({ status: "failed", error: err("ENCRYPTED_DOCUMENT", false) }).retry, null);

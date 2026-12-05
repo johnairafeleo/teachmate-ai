@@ -1,9 +1,9 @@
 import { Worker, type ResourceLimits } from "node:worker_threads";
 
-import { ExtractionError } from "./errors.ts";
+import { ExtractionError, type ExtractionErrorCode, type ExtractionErrorReason, type WorkerMetrics } from "./errors.ts";
 import type { ExtractionResult } from "./extract.ts";
 import { EXTRACTION_LIMITS } from "./limits.ts";
-import { workerResponseSchema, type WorkerRequest } from "./worker/protocol.ts";
+import { workerReadySchema, workerResponseSchema, type WorkerRequest } from "./worker/protocol.ts";
 
 /**
  * CPU isolation for document extraction (node:worker_threads).
@@ -26,6 +26,10 @@ import { workerResponseSchema, type WorkerRequest } from "./worker/protocol.ts";
  *    service bounds the retries). Polling never delays or disables the RSS watchdog.
  *  - No credentials: empty environment, no shared clients; only bytes + plain parameters go in.
  *  - The input buffer is transferred (not copied) when the caller allows it.
+ *  - Ready handshake: the file is sent only after the worker says it has loaded. A failure before
+ *    that is "worker_start" / "worker_not_ready" (infrastructure); after it, the worker was lost.
+ *  - CPU readings (worker.cpuUsage) go into the metrics of every failure. They are for logs only:
+ *    a timeout is never blamed on a document because of them (TASK 005.7.6.6).
  *  - Exactly one reply, validated with Zod; anything else is a protocol error.
  *  - A per-process concurrency limit (slots), so one function instance never runs more parallel
  *    extractions than it has CPU for. Callers acquire a slot BEFORE claiming a document, so "busy"
@@ -198,9 +202,8 @@ export type IsolatedExtractOptions = {
   memory?: MemoryLimits;
   /**
    * The caller already checked admission BEFORE committing to this extraction (the document
-   * service checks it before claiming a document). Then no second check runs here: once a
-   * document is `processing` there is no way back to `uploaded`, so refusing at this point would
-   * turn temporary memory pressure into a permanent failure. The RSS watchdog still applies.
+   * service checks it before claiming a document). Then no second check runs here. The RSS
+   * watchdog still applies.
    */
   admissionChecked?: boolean;
 };
@@ -242,6 +245,7 @@ function runWorker(input: Uint8Array, kind: "pdf" | "docx", remainingMs: number,
       stdout: true, // swallow any library output instead of mixing it into server logs
       stderr: true,
     };
+    const createdAt = performance.now();
     let worker: Worker;
     try {
       worker = options.workerUrl
@@ -253,6 +257,47 @@ function runWorker(input: Uint8Array, kind: "pdf" | "docx", remainingMs: number,
     }
     worker.stdout?.resume();
     worker.stderr?.resume();
+
+    // CPU readings, for the metrics of a failure. cpuUsage() exists from Node 24.6; without it, or
+    // when the worker is starved, readings are missing or old, and the metrics say so.
+    let ready = false;
+    let cpuMs: number | null = null;
+    let cpuAt = 0;
+    let cpuSamples = 0;
+    let cpuInFlight = false;
+    const readCpu = () => {
+      const withCpu = worker as Worker & { cpuUsage?: () => Promise<{ user: number; system: number }> };
+      if (!ready || cpuInFlight || typeof withCpu.cpuUsage !== "function") return;
+      cpuInFlight = true;
+      withCpu.cpuUsage().then(
+        (usage) => {
+          cpuInFlight = false;
+          cpuMs = (usage.user + usage.system) / 1000;
+          cpuAt = performance.now();
+          cpuSamples += 1;
+        },
+        () => {
+          cpuInFlight = false;
+        },
+      );
+    };
+    const metrics = (): WorkerMetrics | undefined => {
+      if (!ready) return undefined;
+      const now = performance.now();
+      const wallMs = Math.max(1, Math.round(now - createdAt)); // cpuUsage also covers the whole thread
+      return {
+        wallMs,
+        cpuMs: cpuMs === null ? null : Math.round(cpuMs),
+        cpuRatio: cpuMs === null ? null : Math.round((cpuMs / wallMs) * 100) / 100,
+        sampleAgeMs: cpuMs === null ? null : Math.round(now - cpuAt),
+        samples: cpuSamples,
+      };
+    };
+    /** Metrics are taken now (when the failure happens), not after termination. */
+    const failWith = (code: ExtractionErrorCode, reason?: ExtractionErrorReason) => {
+      const error = new ExtractionError(code, reason, metrics());
+      return () => reject(error);
+    };
 
     let settled = false;
     const finish = (outcome: () => void) => {
@@ -270,8 +315,8 @@ function runWorker(input: Uint8Array, kind: "pdf" | "docx", remainingMs: number,
       worker.terminate().then(outcome, outcome);
     };
 
-    const timer = setTimeout(() => finish(() => reject(new ExtractionError("TIMEOUT", "worker_timeout"))), remainingMs + WORKER_LIMITS.hardTimeoutGraceMs);
-    const onAbort = () => finish(() => reject(new ExtractionError("TIMEOUT", "aborted")));
+    const timer = setTimeout(() => finish(failWith("TIMEOUT", ready ? "worker_timeout" : "worker_not_ready")), remainingMs + WORKER_LIMITS.hardTimeoutGraceMs);
+    const onAbort = () => finish(failWith("TIMEOUT", "aborted"));
 
     // Worker's own memory (attribution only). Starts after "online" (calls before it reject);
     // one call in flight at a time; a rejected or late call never affects the watchdog below.
@@ -282,6 +327,7 @@ function runWorker(input: Uint8Array, kind: "pdf" | "docx", remainingMs: number,
     let statsTimer: NodeJS.Timeout | undefined;
     const pollStats = () => {
       if (settled) return;
+      readCpu();
       let pending: Promise<number>;
       try {
         pending = readWorkerBytes(worker);
@@ -311,7 +357,7 @@ function runWorker(input: Uint8Array, kind: "pdf" | "docx", remainingMs: number,
     const attributionBytes = memory.documentAttributionBytes ?? MEMORY_LIMITS.documentAttributionBytes;
     const memoryKill = (trigger: "process_memory" | "memory_growth") => {
       const peak = workerPeakBytes;
-      if (peak !== null && peak >= attributionBytes) return () => reject(new ExtractionError("LIMITS_EXCEEDED", trigger));
+      if (peak !== null && peak >= attributionBytes) return failWith("LIMITS_EXCEEDED", trigger);
       return () => reject(new MemoryPressureError(trigger, peak === null ? "unavailable" : "measured", peak));
     };
     const checkMemory = () => {
@@ -323,29 +369,36 @@ function runWorker(input: Uint8Array, kind: "pdf" | "docx", remainingMs: number,
     if (options.signal?.aborted) return onAbort();
     options.signal?.addEventListener("abort", onAbort, { once: true });
 
-    worker.once("message", (message: unknown) => {
+    const onReply = (message: unknown) => {
       const parsed = workerResponseSchema.safeParse(message);
-      if (!parsed.success) return finish(() => reject(new ExtractionError("INTERNAL_ERROR", "worker_protocol")));
+      if (!parsed.success) return finish(failWith("INTERNAL_ERROR", "worker_protocol"));
       const reply = parsed.data;
       if (reply.ok) return finish(() => resolve(reply.result));
-      finish(() => reject(new ExtractionError(reply.code, reply.reason)));
+      finish(failWith(reply.code, reply.reason));
+    };
+    worker.once("message", (message: unknown) => {
+      if (settled) return;
+      if (!workerReadySchema.safeParse(message).success) return finish(failWith("INTERNAL_ERROR", "worker_protocol"));
+      ready = true;
+      worker.once("message", onReply);
+      const request: WorkerRequest = {
+        bytes: ownedBuffer(input, options.transfer === true),
+        kind,
+        mimeType: options.mimeType?.trim() ? options.mimeType : null,
+        // The deadline keeps running while the worker loads; the job gets what is left of it.
+        deadlineMs: Math.max(1, remainingMs - Math.round(performance.now() - createdAt)),
+      };
+      try {
+        worker.postMessage(request, [request.bytes]);
+      } catch {
+        finish(failWith("INTERNAL_ERROR", "worker_start"));
+      }
     });
     worker.once("error", (error: Error & { code?: string }) => {
       const memory = error?.code === "ERR_WORKER_OUT_OF_MEMORY";
-      finish(() => reject(new ExtractionError(memory ? "LIMITS_EXCEEDED" : "INTERNAL_ERROR", memory ? "worker_memory" : "worker_crash")));
+      if (!ready) return finish(failWith("INTERNAL_ERROR", "worker_start")); // never got the file
+      finish(failWith(memory ? "LIMITS_EXCEEDED" : "INTERNAL_ERROR", memory ? "worker_memory" : "worker_crash"));
     });
-    worker.once("exit", () => finish(() => reject(new ExtractionError("INTERNAL_ERROR", "worker_exit"))));
-
-    const request: WorkerRequest = {
-      bytes: ownedBuffer(input, options.transfer === true),
-      kind,
-      mimeType: options.mimeType?.trim() ? options.mimeType : null,
-      deadlineMs: remainingMs,
-    };
-    try {
-      worker.postMessage(request, [request.bytes]);
-    } catch {
-      finish(() => reject(new ExtractionError("INTERNAL_ERROR", "worker_start")));
-    }
+    worker.once("exit", () => finish(failWith("INTERNAL_ERROR", ready ? "worker_exit" : "worker_start")));
   });
 }

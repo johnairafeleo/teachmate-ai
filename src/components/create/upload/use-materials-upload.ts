@@ -8,13 +8,11 @@ import { getPublicEnv } from "@/lib/env/public";
 import { createClient } from "@/lib/supabase/client";
 
 import { UPLOAD_MESSAGES, uploadToStorage } from "./storage-upload";
-import { canStartRun, INITIAL_RUN, isRunBusy, mimeHint, needsPolling, uploadReducer, type SafeMessage, type UploadRun } from "./upload-state";
+import { canStartRun, INITIAL_RUN, isRunBusy, mimeHint, needsPolling, pollDelay, uploadReducer, type SafeMessage, type UploadRun } from "./upload-state";
 
 export type DraftSettings = { title: string; grade: string; subject: string; language: string; theme: string; slideCount: string };
 export type SelectedUpload = { key: string; file: File; kind: "pdf" | "docx" };
 
-const POLL_INTERVAL_MS = 3000;
-const MAX_POLLS = 40; // ~2 minutes, then the teacher can check the status page
 
 const message = (code: string, text: string, retryable: boolean): SafeMessage => ({ code: code as SafeMessage["code"], message: text, retryable });
 const NETWORK_ERROR = message("INTERNAL_ERROR", "We couldn’t reach the server. Check your connection and try again.", true);
@@ -126,7 +124,7 @@ export function useMaterialsUpload() {
     let timer: ReturnType<typeof setTimeout>;
     let cancelled = false;
     const tick = async () => {
-      if (cancelled || polls >= MAX_POLLS) return;
+      if (cancelled) return;
       polls += 1;
       try {
         const status = await getPresentationDocumentsAction(run.presentationId);
@@ -134,9 +132,10 @@ export function useMaterialsUpload() {
       } catch {
         // transient; try again on the next tick
       }
-      if (!cancelled) timer = setTimeout(tick, POLL_INTERVAL_MS);
+      const delay = pollDelay(polls);
+      if (!cancelled && delay !== null) timer = setTimeout(tick, delay);
     };
-    timer = setTimeout(tick, POLL_INTERVAL_MS);
+    timer = setTimeout(tick, pollDelay(0) ?? 0);
     return () => {
       cancelled = true;
       clearTimeout(timer);

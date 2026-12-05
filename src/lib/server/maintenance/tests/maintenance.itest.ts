@@ -152,19 +152,27 @@ describe("stuck processing", () => {
     assert.equal((await processDocument(userCtx(U), ready.id)).ok, true);
     assert.equal((await admin.rpc("svc_mark_document_verified", { p_user_id: U.id, p_document_id: uploaded.id })).error, null);
 
-    // A LIVE token attempt (migration 0800) is never failed, even when the app-side threshold
-    // says "old enough" (here −60 s): the database refuses token attempts younger than 2 minutes.
+    // A token attempt (new app) next to the legacy one (old app instance, token-less claim).
     const [live] = await draft(U, 1);
     await putObject(live.path);
     assert.equal((await admin.rpc("svc_mark_document_verified", { p_user_id: U.id, p_document_id: live.id })).error, null);
     assert.equal((await admin.rpc("svc_claim_document_processing", { p_user_id: U.id, p_document_id: live.id })).error, null);
-    assert.deepEqual(await recoverStuckDocument(mctx(), U.id, live.id), { outcome: "skipped" }, "live attempt refused by the database");
-    assert.equal((await status(live.id))?.processing_status, "processing");
-    assert.ok(await exists(live.path), "live attempt's object kept");
 
-    // stuck (legacy, token-less claim, as an old app instance leaves it) is recovered at once.
+    // Migration 0800: recovery is a compare-and-swap on the observed attempt AND needs 2 minutes
+    // without change by the DATABASE clock, so neither is failed yet even though the app-side
+    // threshold (−60 s) says "old enough".
     assert.deepEqual(await recoverStuckDocument(mctx({}), U.id, stuck.id), { outcome: "skipped" }, "fresh: default 15 min");
-    assert.deepEqual(await recoverStuckDocument(mctx(), U.id, stuck.id), { outcome: "done" });
+    for (const doc of [stuck, live]) {
+      assert.deepEqual(await recoverStuckDocument(mctx(), U.id, doc.id), { outcome: "skipped" }, "younger than 2 min (database clock)");
+      assert.equal((await status(doc.id))?.processing_status, "processing");
+      assert.ok(await exists(doc.path), "object kept while the attempt may be live");
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 2 * 60_000 + 5_000)); // past the database's window
+    assert.deepEqual(await recoverStuckDocument(mctx(), U.id, live.id), { outcome: "done" }, "token attempt recovered by its observed token");
+    assert.deepEqual(await status(live.id), { processing_status: "uploaded", processing_error: null }, "handed back to the teacher");
+    assert.ok(await exists(live.path), "file kept");
+    assert.deepEqual(await recoverStuckDocument(mctx(), U.id, stuck.id), { outcome: "done" }, "legacy attempt recovered (observed null)");
     assert.deepEqual(await status(stuck.id), { processing_status: "failed", processing_error: "INTERNAL_ERROR" });
     assert.equal(await exists(stuck.path), false);
     assert.deepEqual(await recoverStuckDocument(mctx(), U.id, stuck.id), { outcome: "skipped" }, "idempotent");
@@ -183,7 +191,7 @@ describe("deletion", () => {
     const U = await makeUser();
     const [doc] = await draft(U, 1);
     await putObject(doc.path);
-    assert.equal((await admin.rpc("svc_begin_document_deletion", { p_user_id: U.id, p_document_id: doc.id })).error, null);
+    assert.equal((await admin.rpc("svc_begin_document_cleanup", { p_user_id: U.id, p_document_id: doc.id, p_expected_status: "pending_upload" })).error, null);
     const noDeletes = failing((url, method) => url.includes("/storage/v1/object/") && method === "DELETE");
     assert.deepEqual(await cleanupDocument(mctx(NOW, noDeletes), U.id, doc.id), { outcome: "error", kind: "deleting" });
     assert.equal((await status(doc.id))?.processing_status, "deleting", "row kept while the object exists");
@@ -283,7 +291,7 @@ describe("ledger, generation, cross-user, failures, repeat runs", () => {
     assert.deepEqual(await cleanupDocument(mctx(), B.id, pending.id), { outcome: "skipped" });
     assert.deepEqual(await recoverStuckDocument(mctx(), B.id, stuck.id), { outcome: "skipped" });
     assert.equal(await resumePresentationDeletion(mctx(), B.id, pending.presentationId), "skipped");
-    assert.equal((await status(pending.id))?.processing_status, "pending_upload");
+    assert.equal((await status(pending.id))?.processing_status, "deleting", "its own presentation's deletion marked it (migration 0900)");
     assert.equal((await status(stuck.id))?.processing_status, "processing");
     assert.ok(await exists(stuck.path));
   });

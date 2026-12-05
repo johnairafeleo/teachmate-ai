@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Commands
 
-Package manager is **npm**.
+Package manager is **npm**. Node is pinned to 24 (`engines`, `.nvmrc`): the worker memory and CPU readings need it.
 
 ```bash
 npm run dev        # dev server (Turbopack) on http://localhost:3000
@@ -107,6 +107,9 @@ Core stack named in the requirements:
 - **DOCX:** a bounded ZIP reader in `zip.ts` (central directory checked first; ≤1,000 entries, ≤50 MiB declared, ratio ≤100:1) inflates only `[Content_Types].xml` and `word/document.xml` (≤20 MiB) with `fflate@0.8.3`. Limits are enforced on the actual inflated bytes and CRCs are verified. XML with DOCTYPE/ENTITY is rejected; the text walker is prefix-aware and never expands entities.
 - Text is NFC, with controls, bidi, zero-width and tag characters removed, then cut to 100,000 characters; <20 letters/digits gives `NO_TEXT` (no OCR).
 - **CPU isolation** (`isolated-extract.ts`, `worker/extract-worker.ts`, `worker/protocol.ts`): the app calls `extractDocumentIsolated()`, never `extractDocument()` directly. Each extraction runs in a fresh, single-use `worker_threads` worker.
+  - **Ready handshake:** the worker posts `{ ready: true }` once loaded, and the file is sent only then. A failure before it is `worker_start`/`worker_not_ready` (infrastructure); after it, the worker was lost. (`online` fires even for a missing module, so it proves nothing.)
+  - **CPU metrics:** `ExtractionError.metrics` carries wall time, worker CPU time, ratio and sample age (`worker.cpuUsage()`, Node ≥ 24.6). Log only: a timeout is **never** permanent, because the ratio can't tell a heavy file from a slow server (TASK 005.7.6.6).
+  - **Never lower `resourceLimits` without testing:** a limit too small to start in (1 MiB) crashed the whole process; 256 MiB exhaustion was contained 12/12 times.
   - **Hard deadline:** the parent terminates the worker at deadline + 1.5 s, which stops even a synchronous loop.
   - **Heap:** V8 `resourceLimits` per worker (256 MiB old / 48 MiB young generation); running out of heap gives `LIMITS_EXCEEDED` (`worker_memory`). **This does not cap ArrayBuffers/external memory.** PDF.js decodes a compressed content stream into one growing ArrayBuffer: a 1.48 MiB PDF reached +3.1 GiB RSS with only heap limits (TASK 005.7.1).
   - **RSS watchdog** (`MEMORY_LIMITS`): the parent samples `process.memoryUsage.rss()` every 20 ms while a worker runs (the whole process, so other requests on the instance count too) and terminates the worker when RSS > 1,280 MiB (`process_memory`) or more than 512 MiB above the RSS measured when the worker started (`memory_growth`; the baseline is never assumed to be zero). Admission: above 768 MiB (= 1,280 − 512) no extraction starts. The service checks this exactly once, **before** the claim, and answers retryable `SERVER_BUSY`; it then passes `admissionChecked: true`, so `extractDocumentIsolated()` does not check again after the claim. Before TASK 005.7.3 a second check there could permanently fail a claimed document as `TIMEOUT` when memory rose during the claim round trip; a regression test covers this. Direct callers that don't pass the flag get `TIMEOUT`/`memory_busy`, and no worker is started.
@@ -120,13 +123,13 @@ Core stack named in the requirements:
     - **Polling:** starts on the worker's `online` event, one call in flight, every 20 ms, keeping the **peak**. Rejected, throwing or never-answering calls are ignored; polling never delays or disables the RSS watchdog and stops in `finish()`.
     - **Classification** when the watchdog fires:
       - peak ≥ 256 MiB (`documentAttributionBytes`): the document's fault → `ExtractionError LIMITS_EXCEEDED` (permanent);
-      - peak < 256 MiB, or no sample (`attribution: "unavailable"`): shared pressure → `MemoryPressureError`. The service releases the document (retryable `SERVER_BUSY`), at most twice.
+      - peak < 256 MiB, or no sample (`attribution: "unavailable"`): shared pressure → `MemoryPressureError`. The service releases the document (retryable); the third and later releases wait 6 hours.
     - **Measured locally:** ordinary documents peak at 28–158 MiB; a 1 GiB-decoding PDF passes 256 MiB ~0.7 s before the growth limit fires; 640 MiB allocated by the parent doesn't appear in the worker's numbers.
     - `MemoryPressureError` carries only `trigger`, `attribution` and `workerPeakBytes`; it isn't an `ExtractionError` and has no user-facing message of its own.
   - **Watchdog limitations:**
     - It samples, so a single allocation between samples can overshoot. PDF.js grows buffers by doubling, which is why the absolute ceiling sits 768 MiB below 2 GB.
     - `external_memory` counts an ArrayBuffer's allocated size (RSS grows only as pages are written), so right after a doubling it over-reports. Ordinary documents stay ~100 MiB below the threshold.
-    - **False "shared" verdict:** if other requests add a lot of memory quickly while a bomb runs, the growth limit can fire before the bomb's own memory reaches 256 MiB (seen in a unit test with +256 MiB of parent memory within 0.3 s). The bomb is then released; the cap of 2 releases makes the third attempt permanent (`SERVER_CAPACITY`).
+    - **False "shared" verdict:** if other requests add a lot of memory quickly while a bomb runs, the growth limit can fire before the bomb's own memory reaches 256 MiB (seen in a unit test with +256 MiB of parent memory within 0.3 s). The bomb is then released; from the third time it waits 6 hours between attempts.
     - Stats are polled, so a sample can be 20–50 ms old, longer during a single long native call. Worker memory outside V8 (thread stack, code) isn't counted.
   - **No secrets:** the worker's environment contains only `NODE_ENV`, and its input is only bytes plus plain parameters.
   - **Buffer:** transferred, not copied, when `transfer: true`.
@@ -135,8 +138,9 @@ Core stack named in the requirements:
   - **Concurrency:** 1 worker per process (`WORKER_LIMITS.maxConcurrentWorkers`; Hobby has 1 vCPU and Fluid compute shares instances, so a second worker would split the CPU and double the memory at risk). Not environment-configurable. The document service takes a slot **before** claiming a document, so a saturated instance answers `SERVER_BUSY` (retryable) and the document stays `uploaded`.
   - **Bundling:** Turbopack recognises `new Worker(new URL("./worker/extract-worker.ts", import.meta.url))` and emits a `[worker thread]` chunk that's included in the route's `.nft.json` trace. Keep that exact expression form.
   - **Tests:** `tests/isolation.test.ts` uses `tests/fault-worker.ts`, test-only and selected by the input bytes, to simulate hang, crash, exit, invalid replies, out-of-memory and slow workers.
-    - Memory tests use `flateBombPdf(n)` (a valid PDF, ~1 KiB per MiB decoded, built instantly from repeated `Z_FULL_FLUSH` blocks) and a fake `readRss` / `readWorkerBytes` via the test-only `memory` option.
+    - Memory tests use `flateBombPdf(n)` (a valid PDF, ~1 KiB per MiB decoded, built instantly from repeated `Z_FULL_FLUSH` blocks) and fake memory via the test-only `memory` option. Use `phasedMemory()` (`tests/fake-memory.ts`), which spikes by phase (admission / baseline / extraction), never by wall-clock time, and assert the log events: a refusal before the claim and a release return the same `SERVER_BUSY`.
     - `server/documents/tests/isolation.itest.ts` runs the real worker with a dense PDF and a bomb through the service.
+    - `server/documents/tests/diagnostics.ts` (test-only) records operation, attempt, HTTP status/SQLSTATE and timing (no ids, keys or bodies) and names the outcome. An unexpected `INTERNAL_ERROR` always fails the test.
 
 ### Document service and Server Actions (`src/lib/server/documents/`, `src/app/dashboard/create/actions.ts`)
 
@@ -144,33 +148,44 @@ Core stack named in the requirements:
 - **Time budget** (`PROCESSING_BUDGET` in `service.ts`): one `processDocument` request has 45 s; the routes' `maxDuration` is 60.
   - **Start:** the clock starts before authentication. `processDocumentForCurrentUser` calls `processDocumentAuthenticated(verifiedContext, id)`, which takes `deadlineAt` before awaiting `verifiedContext()` (`requireVerifiedUser()` → `getUser()`). A hosted test shows that a 5 s authentication consumes the same budget.
   - **Reserve:** 10 s is always kept for saving or recording a failure.
-  - **Extraction deadline:** min(20 s, time left − 10 s − 1.5 s grace). If less than 3 s would remain, nothing is claimed and the action returns retryable `SERVER_BUSY`; if the download can't start in time, `STORAGE_UNAVAILABLE`. The slot wait shrinks the same way.
+  - **Order:** slot → memory → time check → **claim → download** → extract → save. The worker slot is held during the download.
+  - **Claim rule:** claimed only with 36.5 s left (20 extraction, 11.5 finalising and grace, 2 claim, 3 download); extraction starts only with its full 20 s. Otherwise nothing is written, or the attempt is handed back.
   - **Request timeouts:** every PostgREST/RPC call (`.abortSignal`) and the Storage download (`{ signal }`) gets an `AbortSignal.timeout(min(10 s, time left))` that aborts the real fetch, including the body read. There is no `Promise.race`.
   - **Calls without a signal:** Storage `exists()`/`remove()` are skipped when no time is left (`cleanupPending`). Every Supabase client in the app (`server.ts`, `admin.ts`) uses `fetchWithTimeout` (`src/lib/supabase/fetch-timeout.ts`, 10 s per request), which also bounds Auth calls.
   - **Worst case:** 45 + 10 = 55 s.
-  - **Stale recovery:** a killed request still leaves `processing`, recovered after 120 s. Keep the stale threshold above `maxDuration`.
-- **Attempt tokens and retryable releases** (migration `20261123000800_retryable_processing.sql`):
-  - **Columns:** `processing_attempt uuid` and `memory_release_count smallint` (0–2). A check constraint allows a token only while `processing`, and the trigger `source_documents_clear_attempt` clears it on every transition out of `processing`.
-  - **Claim:** `svc_claim_document_processing` returns a fresh token. After the claim the service uses only the token-scoped `svc_save_document_extract_attempt`, `svc_fail_document_attempt` and `svc_release_document_processing`.
-  - **Release outcomes:** `released` (→ `uploaded`, count + 1), `cap_reached` (third time → `failed` `SERVER_CAPACITY`) or `not_current` (anything else, including the same token again after a lost response). Concurrent calls serialise on the row lock.
-  - **Legacy functions** keep their signatures, for old app instances: `svc_save_document_extract` only saves a token-less attempt, and `svc_fail_document` only fails a token attempt that hasn't changed for 2 minutes (database clock; longer than `maxDuration`). So stale recovery (120 s, app clock) and maintenance (15 min) still work but can never fail a live worker, whatever the clock skew.
-  - **Service after a `MemoryPressureError`:** release (2 tries); on `released` return `uploaded` + `SERVER_BUSY` and keep the file. For anything else, a fresh owner-scoped read decides: `uploaded` → `SERVER_BUSY`; still our attempt → retryable `INTERNAL_ERROR` with nothing touched; `failed` → cleanup after that confirmed read; a newer attempt → `PROCESSING_IN_PROGRESS`. It never falls back to the unscoped fail.
-  - **Quotas:** a release changes none (`uploaded` and `processing` count the same, `file_size` is untouched). The counter isn't writable by teachers: there's no UPDATE grant, and the INSERT grant is limited to 4 columns.
-  - **UI:** `SERVER_BUSY` says the upload is safe and offers the manual **Try again**; `SERVER_CAPACITY` is final (upload again later). There is no automatic retry.
-  - **Status (2026-11-24):** the migration is **drafted, not applied**. It passes on embedded PostgreSQL 17.12, and a dry run against teachmate-ai-dev lists only this file. Until it is applied, the new service code can't run against the hosted project (it selects the new columns and calls the new RPCs). Apply the migration before deploying this code.
-  - **Tests:** `isolation.itest.ts` and `maintenance.itest.ts` have hosted tests for this; `reliability.itest.ts` now waits out the 2-minute window.
-- **Failure recording:** `svc_fail_document` (before a claim) or `svc_fail_document_attempt` (after it) is retried, and afterwards a fresh owner-scoped read decides what happens. Only if that read shows `failed` is the object deleted. If the failure wasn't recorded, the action returns `{ ok: false, INTERNAL_ERROR (retryable) }`, never an ordinary status. A row left in `processing` for more than 120 s is treated as abandoned and recorded as failed on the next call.
+  - **Stale recovery:** a killed request leaves `processing`; it can be recovered after 120 s. Keep that above `maxDuration`.
+- **Attempts, hand-backs and deletion** (migrations `20261123000800_retryable_processing.sql`, applied 2026-11-29, and `20261130000900_reliable_processing.sql`, applied 2026-11-30; both on hosted DEV `teachmate-ai-dev`, ref `gceuqyhuxpmnkmhhaivr`, and nowhere else):
+  - **Applied files are frozen** (fix forward only). SHA-256 of the files: 0800 `d494dddf76dc73ce8557dca4921e6c3eb5d81f40ce169d8074aca627a57f4624`, 0900 `5bfcd3a0b3a1f970f19bb7d0801053ae18cce84be229bbf1cf300ad92f9c815c`. On 2026-11-30 the statements stored by the hosted project (36 and 18) matched them and no hosted function body differed. `main` at f91f5af holds an older, unsafe 0800 that must never be applied.
+  - **0900 is required by this code.** Any other project needs 0100–0900 applied before this code is deployed to it. 0900 stops if the corrected 0800 is missing.
+  - **Claim:** the app creates the token (`randomUUID`) and passes the `processing_epoch` it read to `svc_claim_document_attempt` (idempotent per token; `cooldown` and `stale` are refusals). Entering `processing` in any version raises the epoch, so a late duplicate can't revive an old token.
+  - **Save:** `svc_save_document_attempt` (`saved`/`already_saved`/`not_current`) inserts and never replaces an extract. Retried only for transient errors (`rpc-errors.ts`); an unknown error is never the document's fault.
+  - **Hand-back:** `svc_return_document_attempt` → `uploaded` + cooldown, file kept. `infrastructure`: 15, 30, 60, 120, 240, 300 s. `worker_lost`: 15 s, 30 s, then 6 h. It also cancels a claim that never landed.
+  - **Recording retries** (`recordWithRetries`/`handBack`; hand-back, memory release and failure): always the same token and epoch. Backoff 0.5, 1, 2, 4, 4 s ±20 %, up to 6 calls of ≤3 s within 15 s, ending 2.5 s before the request deadline. The worker slot is freed first. Then a fresh read (≤3 tries) decides: no longer ours → report it and write nothing; still ours and time left → one more identical round; still ours → `INTERNAL_ERROR` and stale recovery. A repeat after a lost reply gets `not_current` and never counts twice.
+  - **Memory:** `svc_release_document_processing`; the third and later → 6 h (`cap_reached`). `SERVER_CAPACITY` is only a stored code from before 0900.
+  - **Counters are separate:** `infra_streak`, `lost_worker_count`, `memory_release_count`. The cooldown (`retry_after`) is checked inside every claim function of every version and is never shortened.
+  - **Permanent only:** invalid/encrypted/oversized/no-text files, worker heap full, worker ≥ 256 MiB at a memory stop, `UPLOAD_MISSING` (double-checked), text the database rejects.
+  - **Stale `processing`:** `svc_recover_abandoned_processing(observed token)` after 2 minutes by the database clock → `uploaded` (lost worker); a token-less legacy attempt still fails. `processDocument` then carries on as a normal claim, so Try again is one click.
+  - **Lock order: presentation → document → extract.** Claim, save, return, fail, release, recover and verify lock only their document; deletion and both cleanup functions lock the presentation first in a separate statement (the joined `FOR UPDATE` of 0800 could deadlock).
+  - **Presentation deletion** marks every document `deleting` in the same transaction, so every later call of every version is refused. Nothing in the app starts one yet. A late upload stays discoverable as an orphan.
+  - **Legacy functions** (old app instances only; `tests/legacy-rpc.test.ts` forbids them here) act on token-less attempts only and respect the cooldown.
+  - **UI:** the status view's `retry { allowed, afterSeconds, stale }` is the server's decision; the browser sends only the document id. The cooldown text ticks visibly but only its end is announced. No automatic retries.
+- **Failure recording** (problems of the document only): one scoped RPC is retried (same backoff as hand-backs), and afterwards a fresh owner-scoped read decides what happens: `svc_fail_unclaimed_document` while still `pending_upload`, `svc_fail_document_attempt` after the claim. Only if that read shows `failed` is the object deleted. If the failure wasn't recorded, the action returns `{ ok: false, INTERNAL_ERROR (retryable) }`, never an ordinary status.
+- **Known limitations:**
+  - An interruption longer than the recording window (or a killed instance) leaves `processing`: 2 minutes until recovery, counted as a lost worker.
+  - A failing hand-back can keep the request open longer (always inside the 45 s budget + 10 s).
+  - The hosted memory-bomb test once ended in an unexplained `INTERNAL_ERROR` (TASK 005.7.6.8); it was not reproduced, and the test now prints every request and log event.
+  - Cooldowns need the teacher to press Try again; the app never retries by itself.
 - **Storage errors** (`storage-errors.ts`; shapes observed on the hosted project): Storage answers almost everything with HTTP 400 and `statusCode` "404", and returns `NoSuchKey` for objects the caller can't read as well as for missing ones. An upload counts as missing only when the download says `NoSuchKey` **and** a service-role `exists()` also says missing. Everything else (`NoSuchBucket` for invalid JWTs, `InvalidKey`, 5xx, network) is retryable and never leads to deletion.
 - **Actions** (`"use server"`, thin; `unstable_rethrow` keeps DAL redirects working):
   - `createMaterialsDraftAction(input)`: Zod-validated input → `create_materials_draft` (atomic). The RPC returns no presentation id, so the service reads it back through RLS. Returns `{ presentationId, bucket, uploads[] }` with `contentType` for `file.slice(0, size, contentType)`.
   - `processDocumentAction(documentId)` (idempotent):
     1. read the row through RLS (no row → NOT_FOUND; no session → UNAUTHENTICATED);
     2. `svc_mark_document_verified`;
-    3. **download while still `uploaded`**: transient failures and short reads stay retryable, because there's no SQL path back from `processing`;
-    4. memory admission and the time check, then the atomic `svc_claim_document_processing` claim, which returns the attempt token (concurrent callers lose and get a status);
+    3. cooldown, slot, memory and time checks (nothing is written yet);
+    4. `svc_claim_document_attempt`, then the download;
     5. `extractDocumentIsolated` with the stored MIME type;
-    6. `svc_save_document_extract_attempt`;
-    7. on failure: `svc_fail_document_attempt(code)`, re-read the row, and delete the object only if the row really is `failed`; on shared memory pressure, `svc_release_document_processing` (see above).
+    6. `svc_save_document_attempt`;
+    7. the document's own problem → `svc_fail_document_attempt`, and its object is deleted only after a fresh read shows `failed`; anything else → handed back (see above).
   - `getPresentationDocumentsAction(presentationId)`: per-file status, extract summary and quota, read through RLS.
 - Results are `{ ok: true, data } | { ok: false, error: SafeError }`, where `SafeError = { code, message, retryable }`. Codes are fixed (`errors.ts`): extraction codes, TQ001–TQ003 mapped to `QUOTA_*`, `UPLOAD_INCOMPLETE`, `STORAGE_UNAVAILABLE`, etc. `processing_error` stores only the code. Logs carry ids and codes, never document text.
 - Admin client use is limited to `svc_*` RPCs and Storage deletion, scoped to the verified user id, after the user-scoped read has proven ownership.
@@ -190,8 +205,8 @@ Core stack named in the requirements:
 
   | Record | Action |
   |---|---|
-  | `pending_upload` older than 24 h | deleted, along with its object |
-  | `processing` older than 15 min | marked failed (`INTERNAL_ERROR`); its object is removed once it really is failed. A token attempt younger than 2 minutes (database clock) is refused and skipped |
+  | `pending_upload` older than 24 h | deleted, along with its object, through `svc_begin_document_cleanup(expected 'pending_upload')`; skipped if it changed meanwhile |
+  | `processing` older than 15 min | `svc_recover_abandoned_processing` with the observed token (null for legacy) → back to `uploaded` with its file (a legacy attempt fails, and its object is removed once it really is failed). A newer attempt, or one younger than 2 minutes (database clock), is skipped |
   | `uploaded` | left for the teacher |
   | `deleting` / failed older than 7 days | the deletion is resumed |
   | Presentation being deleted | every object under `user/presentation/` is removed, then the row (which cascades) |

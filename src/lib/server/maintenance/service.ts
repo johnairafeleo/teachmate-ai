@@ -13,9 +13,11 @@ import { classifyStorageError } from "../documents/storage-errors.ts";
  * re-checked for status and age right before acting; anything that no longer qualifies is
  * skipped. Every step is idempotent, so a run that stops halfway is simply continued by the next.
  *
- *  - pending_upload > 24 h       → begin deletion → remove object (if any) → finish deletion
- *  - processing > 15 min         → svc_fail_document(INTERNAL_ERROR); object removed only once a
- *                                  fresh read shows `failed` (same rule as the document service)
+ *  - pending_upload > 24 h       → svc_begin_document_cleanup(expected pending_upload) → remove
+ *                                  object (if any) → finish deletion; refused if the state changed
+ *  - processing > 15 min         → svc_recover_abandoned_processing(observed token): a token attempt
+ *                                  goes back to `uploaded` with its file; a legacy one fails, and its
+ *                                  object is removed only once a fresh read shows `failed`
  *  - uploaded > 15 min           → left alone: a verified upload the teacher can still process
  *  - deleting document > 15 min  → resume: remove object → finish deletion (row goes only when
  *                                  the object is gone — enforced in SQL)
@@ -116,12 +118,12 @@ const olderThan = (timestamp: string, ms: number) => {
 
 // ------------------------------------------------------------------ documents
 
-type DocumentRow = { id: string; user_id: string; storage_path: string; processing_status: string; created_at: string; updated_at: string };
+type DocumentRow = { id: string; user_id: string; storage_path: string; processing_status: string; processing_attempt: string | null; created_at: string; updated_at: string };
 
 async function readDocument(ctx: MaintenanceContext, ownerId: string, documentId: string): Promise<{ row: DocumentRow } | { missing: true } | { error: string }> {
   const { data, error } = await ctx.admin
     .from("source_documents")
-    .select("id, user_id, storage_path, processing_status, created_at, updated_at")
+    .select("id, user_id, storage_path, processing_status, processing_attempt, created_at, updated_at")
     .eq("id", documentId)
     .eq("user_id", ownerId) // the owner the database reported; a mismatch reads as missing
     .maybeSingle();
@@ -145,11 +147,20 @@ async function removeObjects(ctx: MaintenanceContext, bucket: string, paths: str
   }
 }
 
-/** begin (→ deleting) → remove object → finish (row deleted only if the object is gone). */
-async function deleteDocument(ctx: MaintenanceContext, ownerId: string, documentId: string): Promise<Outcome> {
-  const begin = await ctx.admin.rpc("svc_begin_document_deletion", { p_user_id: ownerId, p_document_id: documentId });
+/**
+ * begin (→ deleting) → remove object → finish (row deleted only if the object is gone).
+ * `expectedStatus` is the status this run observed: svc_begin_document_cleanup refuses (55000)
+ * when the document changed since (e.g. a pending upload that was verified and claimed meanwhile),
+ * so a stale candidate never deletes a live document.
+ */
+async function deleteDocument(ctx: MaintenanceContext, ownerId: string, documentId: string, expectedStatus: "pending_upload" | "failed" | "deleting"): Promise<Outcome> {
+  const begin = await ctx.admin.rpc("svc_begin_document_cleanup", { p_user_id: ownerId, p_document_id: documentId, p_expected_status: expectedStatus });
   if (begin.error) {
     if (begin.error.code === "P0002") return "skipped"; // already gone
+    if (begin.error.code === "55000") {
+      log(ctx, "document.cleanup_state_changed", { expected: expectedStatus });
+      return "skipped";
+    }
     log(ctx, "document.begin_deletion_failed", { sqlstate: begin.error.code || "network" });
     return "error";
   }
@@ -177,13 +188,13 @@ export async function cleanupDocument(ctx: MaintenanceContext, ownerId: string, 
   if ("missing" in fresh) return { outcome: "skipped" };
   const { row } = fresh;
   if (row.processing_status === "pending_upload" && olderThan(row.created_at, opt(ctx, "pendingUploadMaxAgeMs", DAY))) {
-    return { outcome: await deleteDocument(ctx, ownerId, documentId), kind: "pending" };
+    return { outcome: await deleteDocument(ctx, ownerId, documentId, "pending_upload"), kind: "pending" };
   }
   if (row.processing_status === "deleting" && olderThan(row.updated_at, opt(ctx, "deletingResumeMs", 15 * MINUTE))) {
-    return { outcome: await deleteDocument(ctx, ownerId, documentId), kind: "deleting" };
+    return { outcome: await deleteDocument(ctx, ownerId, documentId, "deleting"), kind: "deleting" };
   }
   if (row.processing_status === "failed" && olderThan(row.updated_at, opt(ctx, "failedRetentionMs", 7 * DAY))) {
-    return { outcome: await deleteDocument(ctx, ownerId, documentId), kind: "failed" };
+    return { outcome: await deleteDocument(ctx, ownerId, documentId, "failed"), kind: "failed" };
   }
   return { outcome: "skipped" }; // ready / uploaded / processing, or no longer old enough
 }
@@ -200,17 +211,23 @@ export async function recoverStuckDocument(ctx: MaintenanceContext, ownerId: str
   if (fresh.row.processing_status !== "processing" || !olderThan(fresh.row.updated_at, opt(ctx, "stuckProcessingMs", 15 * MINUTE))) {
     return { outcome: "skipped" };
   }
-  // svc_fail_document only changes pending_upload/uploaded/processing rows: a row that became
-  // ready or failed meanwhile is never overwritten. Since migration 0800 it also refuses a token
-  // attempt that changed less than 2 minutes ago (database clock), so a live worker is never
-  // failed here; the re-read below then reports "skipped".
-  const failed = await ctx.admin.rpc("svc_fail_document", { p_user_id: ownerId, p_document_id: documentId, p_error: "INTERNAL_ERROR" });
+  // Compare-and-swap on the attempt we OBSERVED (its token, or null for a legacy attempt): a newer
+  // attempt, or a row that became ready/failed meanwhile, is never touched. The database also
+  // requires 2 minutes without change (its own clock). Otherwise the re-read reports "skipped".
+  const failed = await ctx.admin.rpc("svc_recover_abandoned_processing", {
+    p_user_id: ownerId,
+    p_document_id: documentId,
+    p_observed_attempt: fresh.row.processing_attempt,
+    p_error: "INTERNAL_ERROR",
+  });
   if (failed.error) {
     log(ctx, "document.fail_rpc_failed", { sqlstate: failed.error.code || "network" });
     return { outcome: "error" };
   }
   const after = await readDocument(ctx, ownerId, documentId);
   if ("error" in after) return { outcome: "error" };
+  // A token attempt goes back to `uploaded` (file kept, the teacher can retry); a legacy one fails.
+  if ("row" in after && failed.data === true && after.row.processing_status === "uploaded") return { outcome: "done" };
   if ("missing" in after || after.row.processing_status !== "failed") return { outcome: "skipped" };
   // Same rule as the document service: a failed document's object is deleted.
   return { outcome: (await removeObjects(ctx, BUCKETS.source, [after.row.storage_path])) ? "done" : "error" };
